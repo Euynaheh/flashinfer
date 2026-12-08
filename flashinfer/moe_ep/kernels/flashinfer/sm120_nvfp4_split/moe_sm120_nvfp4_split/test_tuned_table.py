@@ -113,6 +113,7 @@ def test_owner_bf16_knobs_apply_only_to_owner_callers():
 def _shipped_cases():
     for table in tuned_table._load()["tables"]:
         h, i, k, e = table["signature"]
+        dev_sms, dev_min, dev_align = tuned_table.table_device(table)
         for entry in table["entries"]:
             ep, real = {"ep4_1numa": (4, (3, 0)), "ep8_2numa": (8, (3, 4)),
                         "ep16_2x2numa": (16, (3, 12))}[table["topology"]]
@@ -121,8 +122,8 @@ def _shipped_cases():
             yield MegaMoEHeuristicInput(
                 tokens_per_rank=entry["tokens"], hidden=h, intermediate=i, num_topk=k, num_total_experts=e,
                 data_parallel_size=1, tensor_parallel_size=1, expert_parallel_size=ep,
-                ep_same_numa_peer_count=same, ep_cross_numa_peer_count=cross, num_sms=110,
-                sm_min_partition=8, sm_partition_alignment=8), entry
+                ep_same_numa_peer_count=same, ep_cross_numa_peer_count=cross, num_sms=dev_sms,
+                sm_min_partition=dev_min, sm_partition_alignment=dev_align), entry
 
 
 def test_shipped_table_entries_select_legal_configs():
@@ -180,3 +181,38 @@ def test_every_shipped_entry_resolves_and_passes_the_launch_guard():
             select_transport_overlay(shp, select_megamoe_config(shp, o))
             count += 1
     assert count >= 50
+
+
+def test_ep16_dsv41_tuned_table_and_policy():
+    from .heuristic import (
+        MegaMoEHeuristicInput,
+        select_mainloop_opt,
+        select_megamoe_config,
+        select_transport_overlay,
+        select_xnuma_early_forwarder,
+    )
+
+    for t, want_opt in ((1, 0), (4, 0), (8, 0), (16, 0), (32, 0), (64, 64), (128, 33), (256, 33)):
+        s = MegaMoEHeuristicInput(
+            tokens_per_rank=t,
+            hidden=5120,
+            intermediate=4608,
+            num_topk=6,
+            num_total_experts=384,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            expert_parallel_size=16,
+            ep_same_numa_peer_count=15,
+            ep_cross_numa_peer_count=0,
+            num_sms=110,
+            sm_min_partition=8,
+            sm_partition_alignment=8,
+        )
+        cfg = select_transport_overlay(s, select_megamoe_config(s))
+        assert select_mainloop_opt(s, cfg, ep_numa_split=True) == want_opt, (t, cfg)
+        assert not select_xnuma_early_forwarder(cfg, t, n_cross=12), (t, cfg)
+        if t <= 64:
+            assert cfg.k1_t0_prefetch == 64, (t, cfg)
+        if t == 256:
+            assert cfg.xnuma_chunks == 4
+            assert cfg.k1_sms == 88 and cfg.k2_sms == 22

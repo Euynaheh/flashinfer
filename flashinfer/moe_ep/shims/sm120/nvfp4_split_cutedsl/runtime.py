@@ -110,12 +110,17 @@ def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
 
 def _p2p_split_plan_supported(spec, bundle) -> bool:
     from moe_sm120_nvfp4_split.kernel_fc2_combine import Sm120Fc2CombineKernel
+    from moe_sm120_nvfp4_split.megamoe_kernel import Sm120MegaMoENvfp4SwapABKernel
 
-    return (
-        spec.kernel.comm_backend == "p2p_direct"
-        and not spec.kernel.rank_local_combine
-        and type(bundle.k2) is Sm120Fc2CombineKernel
-    )
+    if spec.kernel.comm_backend != "p2p_direct" or spec.kernel.rank_local_combine:
+        return False
+    if (
+        getattr(spec.kernel, "fused_single_kernel", False)
+        and bundle.k2 is None
+        and getattr(bundle, "fused_launch_ctas", None) is not None
+    ):
+        return type(bundle.k1) is Sm120MegaMoENvfp4SwapABKernel
+    return type(bundle.k2) is Sm120Fc2CombineKernel
 
 
 def select_graph_compile_bucket(
@@ -679,7 +684,7 @@ class MegaMoESm120Nvfp4Frontend:
         modes = self.workspace._xnuma_modes.get(self.compile_bucket)
         return bool(modes and modes[2])
 
-    def _create_xnuma(self, bundle, combine_output):
+    def _create_xnuma(self, spec, bundle, combine_output):
         from types import SimpleNamespace
 
         from moe_sm120_nvfp4_split.transport.xnuma import XnumaTransport
@@ -688,6 +693,12 @@ class MegaMoESm120Nvfp4Frontend:
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
         pack, chunks, ocomb = workspace._xnuma_modes[bucket]
+        fused = bool(
+            getattr(spec.kernel, "fused_single_kernel", False)
+            and bundle.k2 is None
+            and getattr(bundle, "fused_launch_ctas", None) is not None
+        )
+        k2_target = bundle.k1 if fused else bundle.k2
         layout = XnumaLayout(
             fsplit=workspace._xnuma_fsplit,
             world=cfg.world_size,
@@ -708,7 +719,9 @@ class MegaMoESm120Nvfp4Frontend:
         )
         view = SimpleNamespace(
             rank=cfg.rank,
-            _kernel_k2=bundle.k2,
+            _kernel_k2=k2_target,
+            jit_config=spec.jit,
+            kernel_config=spec.kernel,
             my_activation=inputs[0],
             my_activation_sf=inputs[1],
             my_topk_idx=inputs[2],
@@ -723,12 +736,17 @@ class MegaMoESm120Nvfp4Frontend:
             epoch=workspace._xnuma_epoch,
             input_regions=inputs,
             zero_reserved=False,
+            allow_fused_k3=False,
         )
         # Compile-time hooks; set before K1/K2 are compiled for this bucket.
         bundle.k1.token_comm.xnuma = transport.k1_config()
-        for kernel in (bundle.k2, getattr(bundle, "k2_drain", None)):
+        tile_fwd = transport.k2_tile_fwd_config()
+        for kernel in (k2_target, getattr(bundle, "k2_drain", None)):
             if kernel is not None:
-                kernel.xnuma_progress_addr = transport.k2_progress_addr
+                kernel.xnuma_tile_fwd = tile_fwd
+                kernel.xnuma_progress_addr = (
+                    None if tile_fwd is not None else transport.k2_progress_addr
+                )
         return transport
 
     def _ensure_execution(self) -> _ExecutionBuffers:
@@ -764,7 +782,7 @@ class MegaMoESm120Nvfp4Frontend:
                 )
                 shared_workspace = split_shared
                 rank_combine_ready = None
-                xnuma = self._create_xnuma(bundle, combine_output)
+                xnuma = self._create_xnuma(spec, bundle, combine_output)
             elif spec.kernel.comm_backend == "gin":
                 from .network_runtime import create_network_runtime
 
@@ -894,16 +912,27 @@ class MegaMoESm120Nvfp4Frontend:
         )
         runtime_k1 = dict(base_runtime, stream=k1_cuda)
         runtime_k2 = dict(base_runtime, stream=k2_cuda)
+        fused_single_kernel = bool(
+            getattr(spec.kernel, "fused_single_kernel", False)
+            and bundle.k2 is None
+            and getattr(bundle, "fused_launch_ctas", None) is not None
+        )
         # Residency knobs multiply the launch grids on unchanged physical
         # Green partitions (k1_ctas_per_sm: two K1 CTAs per K1 SM;
         # k2_launch_factor: two 8-warp K2 CTAs per K2 SM).
-        k1_launch_clusters = spec.kernel.k1_sms * spec.kernel.k1_ctas_per_sm
+        k1_launch_clusters = (
+            int(bundle.fused_launch_ctas)
+            if fused_single_kernel
+            else spec.kernel.k1_sms * spec.kernel.k1_ctas_per_sm
+        )
         compile_k1 = dict(runtime_k1, max_active_clusters=k1_launch_clusters)
         k2_ctas_per_sm = (
             2 if (spec.kernel.k2_warps == 12 and spec.kernel.k2_tile[1] == 16) else 1
         )
         k2_launch_clusters = (
-            spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
+            0
+            if fused_single_kernel
+            else spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
         )
         compile_k2 = dict(
             runtime_k2,
@@ -913,7 +942,7 @@ class MegaMoESm120Nvfp4Frontend:
         if compiled_pair is None:
             compiled_pair = (
                 cute.compile(bundle.k1, **compile_k1),
-                cute.compile(bundle.k2, **compile_k2),
+                None if fused_single_kernel else cute.compile(bundle.k2, **compile_k2),
             )
             self.workspace._compiled_k12[self.compile_bucket] = compiled_pair
         compiled_k1, compiled_k2 = compiled_pair
@@ -1017,14 +1046,16 @@ class MegaMoESm120Nvfp4Frontend:
             )
 
         k1_executor = compiled_k1.to(None)
-        k2_executor = compiled_k2.to(None)
+        k2_executor = compiled_k2.to(None) if compiled_k2 is not None else None
         drain_executor = compiled_drain.to(None) if compiled_drain else None
         finalizer_executor = compiled_finalizer.to(None) if compiled_finalizer else None
         k3_executor = compiled_k3.to(None)
         all_kernels_ready = time.monotonic()
         # Preserve per-layer graph/weight bindings; only the device/SM partition
         # is shared by sequential calls on this pooled workspace.
-        green_resources = self._green_resources_for(spec)
+        green_resources = (
+            None if fused_single_kernel else self._green_resources_for(spec)
+        )
         network = execution.network
         transport_roles = network.compiled_roles() if network is not None else {}
         transport_kernels = tuple(
@@ -1032,8 +1063,23 @@ class MegaMoESm120Nvfp4Frontend:
         )
         if network is not None:
             transport_kernels += (network._transport.compiled_dispatch_route_builder,)
+        early_forwarder = bool(execution.xnuma is not None and fused_single_kernel)
+        early_fwd_compiled = (
+            execution.xnuma.compiled_forwarder if early_forwarder else None
+        )
+        xnuma_t0_pf = (
+            (
+                int(inputs.fc1_weight.data_ptr()),
+                int(inputs.fc1_weight.numel() * inputs.fc1_weight.element_size()),
+            )
+            if execution.xnuma is not None
+            else None
+        )
         graph = NativeGreenContextGraph.capture(
             xnuma=execution.xnuma,
+            early_forwarder=early_forwarder,
+            xnuma_t0_pf=xnuma_t0_pf,
+            skip_green_binding=fused_single_kernel,
             green_resources=green_resources,
             root_stream=root_stream,
             k1_stream=k1_stream,
@@ -1052,18 +1098,23 @@ class MegaMoESm120Nvfp4Frontend:
                     compiled_drain,
                     compiled_finalizer,
                     compiled_k3,
+                    early_fwd_compiled,
                 )
                 if k is not None
             ),
             compiled_role_owners={
                 0: (compiled_k1, compiled_drain),
-                1: (compiled_k2,),
+                1: (compiled_k2, early_fwd_compiled),
                 **transport_roles,
             },
             launch_reset=network.begin if network is not None else None,
             launch_transport_end=network.end if network is not None else None,
             launch_k1=lambda: k1_executor(**runtime_k1),
-            launch_k2=lambda: k2_executor(**runtime_k2),
+            launch_k2=(
+                (lambda: k2_executor(**runtime_k2))
+                if k2_executor is not None
+                else None
+            ),
             launch_k2_drain=(
                 (lambda: drain_executor(**runtime_drain))
                 if drain_executor is not None

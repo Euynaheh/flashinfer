@@ -92,7 +92,7 @@ class GenericDecodePresetTests(unittest.TestCase):
         self.assertNotIn("k1_stages", knobs)
         self.assertEqual(generic_decode_knobs(shape(128, same=7, cross=0))["k1_stages"], 3)
         # Other devices: no table there, the preset applies.
-        self.assertIsNotNone(generic_decode_knobs(shape(16, same=7, cross=0, model="glm53", sms=156)))
+        self.assertIsNotNone(generic_decode_knobs(shape(16, same=7, cross=0, model="glm53", sms=188)))
 
     def test_out_of_scope(self):
         self.assertIsNone(generic_decode_knobs(shape(256, same=7, cross=0)))           # tokens

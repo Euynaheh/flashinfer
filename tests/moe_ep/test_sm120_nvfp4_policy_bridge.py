@@ -342,3 +342,34 @@ def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected)
     else:
         with pytest.raises(ValueError, match="owner_bf16"):
             runtime._xnuma_owner_combine(config, kernel, 16)
+
+
+def test_ep8_p2p_split_fused_single_kernel_plan(monkeypatch):
+    bootstrap_paths()
+    from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
+
+    frontend = _frontend(
+        monkeypatch,
+        world=8,
+        topk=6,
+        experts=384,
+        hidden=5120,
+        intermediate=2304,
+        same=3,
+        cross=4,
+    )
+    topo = _ep8_topology()
+    topo.force_ibgda_peer_mask = 0xF0
+    frontend.workspace._topology = topo
+    frontend.workspace._execution_plans = {}
+    frontend.workspace._bucket_backends = {16: "p2p_split", 32: "p2p_split"}
+    spec16, bundle16 = frontend._ensure_plan(16)
+    assert spec16.kernel.fused_single_kernel is True
+    assert bundle16.k2 is None
+    assert bundle16.fused_launch_ctas == 106
+    assert runtime._p2p_split_plan_supported(spec16, bundle16) is True
+
+    spec32, bundle32 = frontend._ensure_plan(32)
+    assert spec32.kernel.fused_single_kernel is False
+    assert bundle32.k2 is not None
+    assert runtime._p2p_split_plan_supported(spec32, bundle32) is True

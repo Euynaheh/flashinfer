@@ -80,3 +80,35 @@ class XnumaChunkLayoutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+    def test_record_flag_regions_appended(self):
+        base = XnumaLayout(**dict(T32, tokens_per_rank=128, chunks=8))
+        flg = XnumaLayout(**dict(T32, tokens_per_rank=128, chunks=8, rflags=True))
+        o, q = base.offsets, flg.offsets
+        for k in o:
+            if k != "end":
+                self.assertEqual(o[k], q[k])
+        # offs[E + 1] | lists[T * topk] | map[T] | rows per chunk | aux rows (one u64 per i32)
+        aux_words = flg.aux_row_bytes // 4
+        self.assertEqual(flg.fwords, 49 + 128 * 6 + 128 + 8 + 128 * aux_words)
+        self.assertEqual(q["frx"] % 4096, 0)
+        self.assertGreaterEqual(q["frx"], o["end"])
+        self.assertEqual(q["ftx"] - q["frx"], 4 * flg.fstride)
+        self.assertEqual(q["end"] - q["ftx"], 4 * flg.fstride)
+        self.assertGreaterEqual(flg.fstride, flg.fwords * 8)
+
+    def test_record_flags_span(self):
+        base = XnumaLayout(**dict(T32))
+        flg = XnumaLayout(**dict(T32, rflags=True))
+        o, q = base.offsets, flg.offsets
+        for k in o:
+            if k != "end":
+                self.assertEqual(o[k], q[k])
+        # span: offs[E + 1] | lists[T * min(topk, E)] only
+        self.assertEqual(flg.fwords, 49 + 32 * 6)
+        self.assertEqual(q["frx"] % 4096, 0)
+        self.assertEqual(q["ftx"] - q["frx"], 4 * flg.fstride)
+        self.assertGreaterEqual(q["fsx"] - q["ftx"], 4 * flg.fstride)
+        self.assertGreaterEqual(q["end"] - q["fsx"], 4 * 128 * 4)
+        with self.assertRaises(ValueError):
+            XnumaLayout(**dict(T32, pack=True, rflags=True))
+

@@ -3,8 +3,8 @@
 ## Source
 
 `moe_sm120_nvfp4_split/` comes from `bangyus/cutedsl_megamoe`, branch
-`hanyueh/sm120-nvfp4-split`, commit `9ff486ec`. The FlashInfer delivery uses
-kernel cache ABI `2814542101119` (standalone `281454210`). It is not a
+`hanyueh/sm120-nvfp4-split`, commit `8b38335e`. The FlashInfer delivery uses
+kernel cache ABI `2814542181120` (standalone `281454218`). It is not a
 byte-identical drop: the FlashInfer deviations are listed below, and the
 standalone `tools/sm120_nvfp4_tuning` scripts are not vendored.
 
@@ -162,3 +162,7 @@ dispatch, owner combine, owner_bf16 default.
 - Synced merged 156-SM (RTX PRO 6000D EP4/EP8 DSv4.1 + GLM-5.3) and 110-SM (RTX PRO 5000 EP8 GLM-5.3 + DSv4.1) tuned tables (`tuned_table.json`).
 - Wired per-entry `eviction_for` weight/activation eviction policies in `tuned_table.py` and `api.py`.
 - Added `XNUMA_CHUNKS_MAX_TOKENS = {8: 384}` DCQCN stall guard and `K1_T0_PREFETCH_MAX_EP = 16` in `heuristic.py`.
+
+### 2026-12-08 Sync — Standalone `9ff486ec..8b38335e` (ABI 2814542181120)
+- Synced standalone `hanyueh/sm120-nvfp4-split` through commit `8b38335e` (B3 fused single-kernel decode for `p2p_split` `T <= 16` with `s=8, c=1` and 10-stage SMEM cap lift; PDL graph edge upgrades `K1 -> K2_drain` and `K1 -> fwd`; per-tile streaming return `tile_fwd` enabled at `T >= 32` and fused `T <= 16`; `t=0` FC1 weight L2 prefetch in xnuma sender; flagged records `rflags` support; warp-specialized sender).
+- Updated `runtime.py` shim and `runtime/green_context.py` for fused single-kernel `p2p_split` execution (`skip_green_binding`, `early_forwarder`, `xnuma_t0_pf`, `tile_fwd` wiring) while preserving FlashInfer outer CUDA-graph child-node capture and shared-region `xnuma` deviations.

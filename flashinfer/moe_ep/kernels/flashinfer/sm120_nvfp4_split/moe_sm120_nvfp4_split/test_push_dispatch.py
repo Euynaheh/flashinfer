@@ -51,7 +51,9 @@ class TransportOverlayTests(unittest.TestCase):
         ep16 = resolve(shape(16, ep=16, same=15))
         self.assertEqual((ep16.push_dispatch, ep16.k1_t0_prefetch), (False, 0))
         ep16 = resolve(shape(16, ep=16, same=15), TransportOverlay(push_dispatch=True))
-        self.assertEqual((ep16.push_dispatch, ep16.k1_t0_prefetch), (True, 0))
+        self.assertEqual((ep16.push_dispatch, ep16.k1_t0_prefetch), (True, 64))
+        ep32 = resolve(shape(16, ep=32, same=31), TransportOverlay(push_dispatch=True))
+        self.assertEqual((ep32.push_dispatch, ep32.k1_t0_prefetch), (True, 0))
 
     def test_t0_prefetch_follows_push(self):
         cfg = resolve(shape(16), TransportOverlay(push_dispatch=False))
@@ -162,39 +164,66 @@ class XnumaChunksTests(unittest.TestCase):
     SIGS = {"dsv41": (5120, 4608, 6, 384), "glm53": (4096, 4096, 8, 288)}
 
     def test_rule(self):
-        from .heuristic import (XNUMA_CHUNKS_ANCHORS, XNUMA_CHUNKS_G, XNUMA_CHUNKS_MEASURED,
-                                select_xnuma_chunks)
+        from .heuristic import (XNUMA_CHUNKS_ANCHORS, XNUMA_CHUNKS_G, XNUMA_CHUNKS_MAX_TOKENS,
+                                XNUMA_CHUNKS_MEASURED, select_xnuma_chunks)
 
         for ep, measured in XNUMA_CHUNKS_MEASURED.items():
             n_cross = 4 if ep == 8 else ep - 4
+            upper = XNUMA_CHUNKS_MAX_TOKENS.get(ep, 1 << 30)
             for model, sig in self.SIGS.items():
                 e = sig[3] // ep
                 anchors = XNUMA_CHUNKS_ANCHORS.get((ep, sig), ())
                 for a in measured:
-                    want = XNUMA_CHUNKS_G[ep] if a in anchors else 0
+                    want = XNUMA_CHUNKS_G[ep] if a in anchors and a <= upper else 0
                     self.assertEqual(select_xnuma_chunks(a, ep, n_cross, e, sig, 110), want, (ep, model, a))
                     self.assertEqual(select_xnuma_chunks(a, ep, n_cross, e, sig, 188), 0)
                     self.assertEqual(select_xnuma_chunks(a, ep, n_cross, e, None, 110), 0)
                     self.assertEqual(select_xnuma_chunks(a, ep, 0, e, sig, 110), 0)  # one P2P domain
                 self.assertEqual(select_xnuma_chunks(2 * max(measured) + 1, ep, n_cross, e, sig, 110), 0)
         self.assertEqual(select_xnuma_chunks(4096, 4, 0, 96, self.SIGS["dsv41"], 110), 0)
-        # nearest measured anchor: EP8 dsv41 T256..T1024 follow the T512 decision
+        # nearest measured anchor: EP8 dsv41 T91..T384 follow the T128/T512
+        # decisions, bounded at XNUMA_CHUNKS_MAX_TOKENS[8] = 384
         dsv = self.SIGS["dsv41"]
-        if 512 in XNUMA_CHUNKS_ANCHORS.get((8, dsv), ()):
+        if (128, 512) == XNUMA_CHUNKS_ANCHORS.get((8, dsv), ()):
+            self.assertEqual(select_xnuma_chunks(90, 8, 4, 48, dsv, 110), 0)  # nearer T64
+            self.assertEqual(select_xnuma_chunks(91, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
+            self.assertEqual(select_xnuma_chunks(128, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
             self.assertEqual(select_xnuma_chunks(256, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
-            self.assertEqual(select_xnuma_chunks(1024, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
+            self.assertEqual(select_xnuma_chunks(384, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
+            self.assertEqual(select_xnuma_chunks(385, 8, 4, 48, dsv, 110), 0)
             self.assertEqual(select_xnuma_chunks(1025, 8, 4, 48, dsv, 110), 0)
 
+    def test_prefill_keeps_the_span_dispatch(self):
+        """Regression: the chunked dispatch sends each cross-NUMA owner only
+        its routed rows, so skewed routes oversubscribe the hot owners' NICs;
+        on RoCE the ECN / DCQCN rate cuts stalled single EP8 calls for 10-110
+        ms from 512 tokens per rank (DSv4.1 power-law T512, GLM-5.3 power-law
+        T1024 / T4096, DSv4.1 T4096). EP8 calls above 384 tokens per rank
+        keep the span dispatch whatever the anchors say."""
+        from . import heuristic
+        from .heuristic import XNUMA_CHUNKS_MAX_TOKENS, select_xnuma_chunks
+
+        self.assertEqual(XNUMA_CHUNKS_MAX_TOKENS, {8: 384})
+        for model, sig in self.SIGS.items():
+            e = sig[3] // 8
+            # even with every EP8 anchor gated on
+            with patch.dict(heuristic.XNUMA_CHUNKS_ANCHORS, {(8, sig): (16, 64, 128, 512)}):
+                self.assertEqual(select_xnuma_chunks(384, 8, 4, e, sig, 110), 8, model)
+                for t in (385, 512, 768, 1024):
+                    self.assertEqual(select_xnuma_chunks(t, 8, 4, e, sig, 110), 0, (model, t))
+
     def test_overlay_default_and_override(self):
-        from .heuristic import XNUMA_CHUNKS_ANCHORS, XNUMA_CHUNKS_G
+        from .heuristic import XNUMA_CHUNKS_G
 
         def split_shape(tokens, ep, model="dsv41", domain=4):
             return tuned_table.with_ep_layout(shape(tokens, ep=ep, same=ep - 1, model=model),
                                               num_hosts=max(1, ep // 8), p2p_domain_size=domain)
 
-        for ep, model, tokens in ((8, "dsv41", 512), (8, "dsv41", 128), (8, "glm53", 128),
-                                  (16, "dsv41", 128), (16, "glm53", 16)):
-            on = tokens in XNUMA_CHUNKS_ANCHORS.get((ep, self.SIGS[model]), ())
+        # EP8 dsv41: the T128/T512 anchors' decisions, bounded at 384 tokens per rank
+        for ep, model, tokens, on in ((8, "dsv41", 512, False), (8, "dsv41", 384, True),
+                                      (8, "dsv41", 128, True), (8, "dsv41", 64, False),
+                                      (8, "glm53", 128, False),
+                                      (16, "dsv41", 128, False), (16, "glm53", 16, False)):
             cfg = resolve(split_shape(tokens, ep, model))
             self.assertEqual(cfg.xnuma_chunks, XNUMA_CHUNKS_G[ep] if on else 0, (ep, model, tokens))
             if on:

@@ -7,6 +7,7 @@ import pytest
 from .api import MegaMoECompileSpec, MegaMoEProblemSpec, select_compile_spec
 from .heuristic import (
     DECODE_MAINLOOP_OPT,
+    DECODE_MAINLOOP_OPT_STAGED_ADEEP,
     DECODE_MAINLOOP_OPT_MAX_TOKENS,
     DECODE_MAINLOOP_OPT_MIN_TOKENS,
     PREFILL_MAINLOOP_OPT,
@@ -53,7 +54,7 @@ def test_decode_grouped_publish_default():
     assert spec.jit.mainloop_opt == DECODE_MAINLOOP_OPT
     assert _spec("glm53", 128).kernel.k1_tile[1] == 32
     assert _spec("glm53", 128).jit.mainloop_opt == 0
-    assert _spec("dsv41", 128, ep=8).jit.mainloop_opt == 0
+    assert _spec("dsv41", 128, ep=8).jit.mainloop_opt == DECODE_MAINLOOP_OPT_STAGED_ADEEP
     assert _spec("dsv41", 256).jit.mainloop_opt == 0
 
 

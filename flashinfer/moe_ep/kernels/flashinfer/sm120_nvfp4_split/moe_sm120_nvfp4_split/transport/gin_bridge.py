@@ -25,8 +25,13 @@ def initialize(context, arena_bytes, shadow=None, reserved_bytes=0):
  SIDE='both' if network else 'none'
  rank=context.ep_rank;world=context.ep_size
  out=Path(os.environ.get('AUDIT_OUT',str(Path.home()/'.cache/megamoe/gin_logs'/str(os.getpid()))));out.mkdir(parents=True,exist_ok=True)
- hcas=os.environ.get('MEGAMOE_GIN_HCA_MAP','mlx5_3,mlx5_2,mlx5_1,mlx5_0,mlx5_7,mlx5_6,mlx5_5,mlx5_4').split(',')
- os.environ.update(NCCL_IB_HCA='='+hcas[context.local_rank]+':1',NCCL_GIN_TYPE='3',NCCL_GIN_ENABLE='1' if network else '0',NCCL_IB_MERGE_NICS='0',NCCL_GIN_GDAKI_NIC_HANDLER=os.environ.get('MEGAMOE_GIN_NIC_HANDLER','2'),NCCL_GIN_GDAKI_QP_DEPTH='1024',NCCL_P2P_DISABLE='0',NCCL_NVLS_ENABLE='0',NCCL_DEBUG='INFO',NCCL_DEBUG_SUBSYS='INIT,NET,REG',NCCL_DEBUG_FILE=str(out/f'gin_rank{rank}.log'))
+ env_updates=dict(NCCL_GIN_TYPE='3',NCCL_GIN_ENABLE='1' if network else '0',NCCL_IB_MERGE_NICS='0',NCCL_GIN_GDAKI_NIC_HANDLER=os.environ.get('MEGAMOE_GIN_NIC_HANDLER',os.environ.get('NCCL_GIN_GDAKI_NIC_HANDLER','2')),NCCL_GIN_GDAKI_QP_DEPTH='1024',NCCL_P2P_DISABLE='0',NCCL_NVLS_ENABLE='0')
+ if 'NCCL_IB_HCA' not in os.environ:
+  hcas=os.environ.get('MEGAMOE_GIN_HCA_MAP','mlx5_3,mlx5_2,mlx5_1,mlx5_0,mlx5_7,mlx5_6,mlx5_5,mlx5_4').split(',')
+  env_updates['NCCL_IB_HCA']='='+hcas[context.local_rank]+':1'
+ if 'NCCL_DEBUG' not in os.environ and os.environ.get('MEGAMOE_GIN_DEBUG_LOG','0')=='1':
+  env_updates.update(NCCL_DEBUG='INFO',NCCL_DEBUG_SUBSYS='INIT,NET,REG',NCCL_DEBUG_FILE=str(out/f'gin_rank{rank}.log'))
+ os.environ.update(env_updates)
  library=validate_artifacts();HOST=C.CDLL(str(ROOT/'gin_host.so'));V=C.c_void_p;I=C.c_int;U=C.c_ulonglong
  HOST.eq_set_library.argtypes=[C.c_char_p];HOST.eq_set_library.restype=I;check(HOST.eq_set_library(str(library).encode()))
  HOST.eq_error.restype=C.c_char_p;HOST.eq_version.argtypes=[C.POINTER(I)];HOST.eq_unique_id.argtypes=[V]
@@ -228,6 +233,11 @@ def quiet(obj):
 def put_block(obj,dst,src,peer):put(obj,dst,src,peer,blocking=True)
 @cute.jit
 def put_nbi_block(obj,dst,src,peer):put(obj,dst,src,peer,blocking=False)
+
+@cute.jit
+def put_nbi_thread0(obj,dst,src,peer):
+ if cute.arch.thread_idx()[0]==Int32(0):
+  put_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1],peer,dst.iterator.toint(),src.iterator.toint(),Int64(cute.size(src))*Int64(src.element_type.width//8),Int32(0))
 
 fused_ffi=cute.ffi(name='megamoe_gin_put_commit',params_types=[Int64,Int32,Int32,Int32,Int64,Int64,Int64,Int64,Int64])
 @cute.jit
