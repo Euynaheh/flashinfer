@@ -40,7 +40,7 @@ from .jit_config import Sm120JitConfig
 # Rank-local combine now reserves a source-generated contributor-plan plane.
 # Version 22 refreshes generated code for whole-warp rank-local reduction;
 # the workspace layout and completion protocol are unchanged.
-KERNEL_CACHE_ABI = 2814542101119  # FlashInfer delivery of standalone 281454210 (grouped hot-expert K1 publish, chunked p2p_split dispatch, RLC at EP > top-k, p2p_split owner combine)
+KERNEL_CACHE_ABI = 2814542101120  # FlashInfer delivery of standalone 281454210 (grouped hot-expert K1 publish, chunked p2p_split dispatch, RLC at EP > top-k, p2p_split owner combine)
 
 
 @dataclass(frozen=True)
@@ -365,6 +365,17 @@ def select_compile_spec(
                       and problem.gate_up_clamp == 10.0),
         )
         resolved_jit = replace(resolved_jit, fc1_utility_postprocess=enabled)
+    if (
+        resolved_jit.weight_eviction_policy is None
+        or resolved_jit.activation_eviction_policy is None
+    ):
+        from .tuned_table import eviction_for
+
+        tab_w, tab_a = eviction_for(heuristic_input, numerical_contract)
+        if resolved_jit.weight_eviction_policy is None and tab_w is not None:
+            resolved_jit = replace(resolved_jit, weight_eviction_policy=tab_w)
+        if resolved_jit.activation_eviction_policy is None and tab_a is not None:
+            resolved_jit = replace(resolved_jit, activation_eviction_policy=tab_a)
     from .heuristic import select_transport_overlay, select_mainloop_opt
     selected = select_transport_overlay(heuristic_input, selected, transport_overlay)
     if resolved_jit.mainloop_opt is None:

@@ -265,11 +265,11 @@ def test_ep8_p2p_split_bucket_uses_folded_selection(monkeypatch):
     frontend.workspace._topology = _ep8_topology()
     frontend.workspace._bucket_backends = {32: "p2p_split"}
     split = frontend._select_spec(32).kernel
-    # DSV4.1-Flash EP8 T32 anchor (dual-route retune 4800ae57): p2p_split,
-    # K1 N32, K2 N16, 8-warp K2 with tail reclaim.
+    # DSV4.1-Flash EP8 T32 anchor (dual-route 110-SM retune): p2p_split,
+    # K1 N16, K2 N32, 8-warp K2 with tail reclaim.
     assert split.comm_backend == "p2p_direct"
     assert not split.rank_local_combine
-    assert (split.k1_tile[1], split.k2_tile[1], split.k2_warps) == (32, 16, 8)
+    assert (split.k1_tile[1], split.k2_tile[1], split.k2_warps) == (16, 32, 8)
     assert split.k2_tail_reclaim
     assert (split.tx_sms, split.rx_sms) == (0, 0)
     gin = frontend._select_spec(1024).kernel

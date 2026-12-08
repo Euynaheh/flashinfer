@@ -305,6 +305,16 @@ def utility_for(shape, generic_decode_preset: bool = True, config=None,
     return knobs["fc1_utility_postprocess"] == "on"
 
 
-__all__ = ["for_contract", "LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
+def eviction_for(shape, contract: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+    """Return (weight_eviction_policy, activation_eviction_policy) from the
+    matched tuned_table entry, or (None, None) when unset."""
+    entry = lookup(shape, contract)
+    knobs = entry["knobs"] if entry is not None else None
+    if knobs is None:
+        return (None, None)
+    return (knobs.get("weight_eviction_policy"), knobs.get("activation_eviction_policy"))
+
+
+__all__ = ["eviction_for", "for_contract", "LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
            "hybrid_available", "layout_of", "lookup", "nearest_entry", "overrides_for", "preferred_ep8_backend",
            "rule_backend", "table_device", "table_key", "topology_of", "utility_for", "with_ep_layout"]

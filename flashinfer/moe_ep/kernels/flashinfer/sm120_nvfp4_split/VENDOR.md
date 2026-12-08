@@ -157,3 +157,8 @@ rule; `db07ca3` and `9ea1198` power-law-gated anchors, layout- and
 device-keyed tables, 8-warp K2 tail reclaim; `9ff486ec` K1 reset-barrier
 elision, hot-expert grouped K1 publish, RLC at EP > top-k, chunked p2p_split
 dispatch, owner combine, owner_bf16 default.
+
+### 2026-12-08 Sync (ABI 2814542101120)
+- Synced merged 156-SM (RTX PRO 6000D EP4/EP8 DSv4.1 + GLM-5.3) and 110-SM (RTX PRO 5000 EP8 GLM-5.3 + DSv4.1) tuned tables (`tuned_table.json`).
+- Wired per-entry `eviction_for` weight/activation eviction policies in `tuned_table.py` and `api.py`.
+- Added `XNUMA_CHUNKS_MAX_TOKENS = {8: 384}` DCQCN stall guard and `K1_T0_PREFETCH_MAX_EP = 16` in `heuristic.py`.

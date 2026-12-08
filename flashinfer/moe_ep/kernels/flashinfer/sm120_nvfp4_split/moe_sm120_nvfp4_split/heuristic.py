@@ -89,6 +89,7 @@ XNUMA_CHUNKS_ANCHORS: dict = {
     (8, (5120, 4608, 6, 384)): (512,),
 }
 XNUMA_CHUNKS_NUM_SMS = 110
+XNUMA_CHUNKS_MAX_TOKENS = {8: 384}
 
 
 def _nearest_anchor(tokens_per_rank: int, measured) -> Optional[int]:
@@ -115,6 +116,9 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
         return 0
     anchor = _nearest_anchor(tokens_per_rank, XNUMA_CHUNKS_MEASURED.get(ep, ()))
     if anchor is None or anchor not in XNUMA_CHUNKS_ANCHORS.get((ep, tuple(int(v) for v in signature)), ()):
+        return 0
+    upper = XNUMA_CHUNKS_MAX_TOKENS.get(ep)
+    if upper is not None and int(tokens_per_rank) > upper:
         return 0
     return min(XNUMA_CHUNKS_G[ep], max_chunks(n_cross, experts_per_rank))
 
@@ -190,7 +194,7 @@ PUSH_DISPATCH_MAX_EP = 8
 # transport (p2p_direct or p2p_split) and the K1 ready queue.
 K1_T0_PREFETCH_MAX_K_TILES = 64
 K1_T0_PREFETCH_DEFAULT_K_TILES = K1_T0_PREFETCH_MAX_K_TILES
-K1_T0_PREFETCH_MAX_EP = 8
+K1_T0_PREFETCH_MAX_EP = 16
 
 
 @dataclass(frozen=True)
