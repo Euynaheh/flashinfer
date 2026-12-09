@@ -40,7 +40,6 @@ def test_ep8_frontend_native_policy_bridge(
         4096,
         2048,
         gate_up_clamp=10.0,
-        numerical_contract="owner_bf16",
         knobs=knobs,
     )
     frontend.workspace = SimpleNamespace(
@@ -86,7 +85,6 @@ def _frontend(monkeypatch, *, world, topk, experts, hidden, intermediate, same, 
         hidden,
         intermediate,
         gate_up_clamp=10.0,
-        numerical_contract="owner_bf16",
     )
     frontend.workspace = SimpleNamespace(
         _topology=SimpleNamespace(
@@ -306,15 +304,14 @@ def test_uniform_xnuma_modes_fit_one_control_region():
 
 
 @pytest.mark.parametrize(
-    "contract,tp,rlc,expected",
+    "tp,rlc,expected",
     [
-        ("owner_bf16", 1, False, True),
-        ("ordinary_topk", 1, False, False),
-        ("owner_bf16", 2, False, False),
-        ("owner_bf16", 1, True, False),
+        (1, False, True),
+        (2, False, False),
+        (1, True, False),
     ],
 )
-def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected):
+def test_xnuma_owner_combine_selection(monkeypatch, tp, rlc, expected):
     bootstrap_paths()
     from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
     from moe_sm120_nvfp4_split.runtime import green_context
@@ -323,7 +320,6 @@ def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     # GLM5.3-Flash EP8 T128: a measured owner-combine anchor on the 110-SM device.
     config = SimpleNamespace(
-        numerical_contract=contract,
         tensor_parallel_size=tp,
         world_size=8,
         hidden=4096,
@@ -340,7 +336,7 @@ def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected)
     if expected:
         assert runtime._xnuma_owner_combine(config, kernel, 16) is True
     else:
-        with pytest.raises(ValueError, match="owner_bf16"):
+        with pytest.raises(ValueError, match="TP1"):
             runtime._xnuma_owner_combine(config, kernel, 16)
 
 

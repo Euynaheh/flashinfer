@@ -43,7 +43,9 @@ def ep_layout(topology) -> tuple[int, int]:
     return len(hosts), int(topology.same_numa_peer_count) + 1
 
 
-def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
+def plan_p2p_split_buckets(
+    config, topology, buckets, *, cached_knobs: dict[int, dict[str, Any]] | None = None
+) -> set[int]:
     """Compile buckets that run p2p_split on an EP spanning NUMA nodes.
 
     Same-NUMA peers keep direct P2P; every cross-NUMA peer is served through
@@ -87,6 +89,13 @@ def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
         if requested == "p2p_split":
             chosen.add(bucket)
             continue
+        if requested is None and cached_knobs:
+            cached_backend = (cached_knobs.get(bucket) or {}).get("comm_backend")
+            if cached_backend == "gin":
+                continue
+            if cached_backend == "p2p_split":
+                chosen.add(bucket)
+                continue
         shape = MegaMoEHeuristicInput(
             tokens_per_rank=bucket,
             hidden=config.hidden,
@@ -186,24 +195,12 @@ class MegaMoESm120Nvfp4Config:
     data_parallel_size: int = 1
     tensor_parallel_size: int = 1
     knobs: dict[str, Any] | None = None
-    # owner_bf16 (default, like the standalone selector) permits owner-rank BF16
-    # partials (rank-local combine, p2p_split owner combine); ordinary_topk keeps
-    # the per-slot top-k reduction.
-    numerical_contract: str = "owner_bf16"
 
     @property
     def local_experts(self) -> int:
         return self.num_total_experts // self.world_size
 
     def validate(self) -> None:
-        if self.numerical_contract not in ("ordinary_topk", "owner_bf16"):
-            raise ValueError("unknown NVFP4 numerical contract")
-        if self.numerical_contract == "ordinary_topk" and (self.knobs or {}).get(
-            "rank_local_combine"
-        ):
-            raise ValueError(
-                "rank_local_combine requires owner_bf16 numerical permission"
-            )
         if self.world_size <= 0 or not 0 <= self.rank < self.world_size:
             raise ValueError("invalid EP rank/world size")
         if self.num_total_experts % self.world_size:
@@ -316,6 +313,7 @@ class MegaMoESm120Nvfp4Workspace:
     _xnuma_fsplit: int = 2
     # p2p_split bucket -> (pack, chunks, owner combine) of its xnuma layout.
     _xnuma_modes: dict[int, tuple[bool, int, bool]] = field(default_factory=dict)
+    _cached_knobs: dict[int, dict[str, Any]] = field(default_factory=dict)
     _destroyed: bool = False
 
     def _has_prepared_frontend(self, transformed_weights, output: torch.Tensor) -> bool:
@@ -422,24 +420,49 @@ class MegaMoESm120Nvfp4Frontend:
         backends = getattr(self.workspace, "_bucket_backends", None) or {}
         return backends.get(bucket) == "p2p_split"
 
-    def _heuristic_overrides(self, *, p2p_split: bool = False):
+    def _heuristic_overrides(self, *, p2p_split: bool = False, bucket: int | None = None):
+        import logging
+
         from moe_sm120_nvfp4_split.heuristic import MegaMoEHeuristicOverrides
 
         fields = {field.name for field in dataclasses.fields(MegaMoEHeuristicOverrides)}
-        values = dict(self.config.knobs or {})
-        unknown = sorted(set(values) - fields)
-        if unknown:
-            raise ValueError(f"unknown SM120 NVFP4 tuning knobs: {unknown}")
         cross = self.workspace._topology.cross_numa_peer_count
         backend = "gin" if cross else "p2p_direct"
         allowed = {backend, "p2p_split"} if cross else {backend}
-        if values.get("comm_backend", backend) not in allowed:
+
+        # Precedence: explicit config.knobs > FLASHINFER_MOE_EP_KNOB_CACHE > tuned_table > heuristic.
+        values: dict[str, Any] = {}
+        cached_map = getattr(self.workspace, "_cached_knobs", None) or {}
+        lookup_bucket = getattr(self, "compile_bucket", None) if bucket is None else bucket
+        cached = cached_map.get(lookup_bucket) or {} if lookup_bucket is not None else {}
+        if cached:
+            bad_cached = sorted(set(cached) - fields)
+            if bad_cached:
+                logging.getLogger(__name__).warning(
+                    "Ignoring unknown cached SM120 NVFP4 knobs for bucket %s: %s",
+                    lookup_bucket,
+                    bad_cached,
+                )
+            for key, val in cached.items():
+                if key not in fields:
+                    continue
+                if key == "comm_backend" and val not in allowed:
+                    continue
+                values[key] = val
+
+        explicit = dict(self.config.knobs or {})
+        unknown = sorted(set(explicit) - fields)
+        if unknown:
+            raise ValueError(f"unknown SM120 NVFP4 tuning knobs: {unknown}")
+        if explicit.get("comm_backend", backend) not in allowed:
             raise ValueError(
                 "Communication override conflicts with discovered EP topology"
             )
+        values.update(explicit)
+
         if p2p_split:
             # Kernels see one P2P group; cross-NUMA peers are shadowed.
-            if values.get("rank_local_combine"):
+            if explicit.get("rank_local_combine"):
                 raise ValueError("p2p_split requires rank_local_combine off")
             values["rank_local_combine"] = False
             backend = "p2p_direct"
@@ -483,7 +506,7 @@ class MegaMoESm120Nvfp4Frontend:
         # The native policy calls local P2P + cross-NUMA GIN gin_hybrid;
         # FlashInfer's topology-owned transport calls the same mode gin.
         p2p_split = self._is_p2p_split(tokens_per_rank)
-        overrides = self._heuristic_overrides(p2p_split=p2p_split)
+        overrides = self._heuristic_overrides(p2p_split=p2p_split, bucket=tokens_per_rank)
         if overrides.comm_backend == "gin":
             overrides = dataclasses.replace(overrides, comm_backend="gin_hybrid")
         same_numa = self.workspace._topology.same_numa_peer_count
@@ -502,7 +525,7 @@ class MegaMoESm120Nvfp4Frontend:
             sm_min_partition=minimum,
             sm_partition_alignment=alignment,
             overrides=overrides,
-            numerical_contract=cfg.numerical_contract,
+            numerical_contract="owner_bf16",
             jit=jit,
         )
         if spec.kernel.comm_backend == "gin_hybrid":
@@ -1291,13 +1314,47 @@ def allocate_workspace(
             ),
         }
     )
-    split_buckets = plan_p2p_split_buckets(config, topology, buckets)
+    from moe_sm120_nvfp4_split.runtime.green_context import query_sm_resource_info
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.nvfp4_nvfp4_bf16_cutedsl.knob_cache import (
+        current_device_name,
+        resolve_bucket_knobs,
+        topology_key,
+    )
+
+    num_sms, sm_min_partition, sm_partition_alignment = query_sm_resource_info()
+    num_hosts, p2p_domain_size = ep_layout(topology)
+    topo_key = topology_key(
+        world_size=config.world_size,
+        same_numa_peers=int(getattr(topology, "same_numa_peer_count", 0)),
+        cross_numa_peers=int(getattr(topology, "cross_numa_peer_count", 0)),
+        num_hosts=int(num_hosts),
+        p2p_domain_size=int(p2p_domain_size),
+        num_sms=int(num_sms),
+        sm_min_partition=int(sm_min_partition),
+        sm_partition_alignment=int(sm_partition_alignment),
+    )
+    cached_knobs = resolve_bucket_knobs(
+        buckets=buckets,
+        device_name=current_device_name(),
+        world_size=config.world_size,
+        hidden_size=config.hidden,
+        intermediate_size=config.intermediate,
+        num_experts=config.num_total_experts,
+        top_k=config.num_topk,
+        topology=topo_key,
+        control_group=control_group,
+        rank=config.rank,
+    )
+    split_buckets = plan_p2p_split_buckets(
+        config, topology, buckets, cached_knobs=cached_knobs
+    )
     planned = SimpleNamespace(
         config=config,
         _execution_plans={},
         _topology=topology,
         _green_resources={},
         _bucket_backends={bucket: "p2p_split" for bucket in split_buckets},
+        _cached_knobs=cached_knobs,
     )
     size = config.max_tokens_per_rank
     scale_columns = round_up(ceil_div(config.hidden, 16), 4)
@@ -1520,6 +1577,7 @@ def allocate_workspace(
         ),
         _xnuma_fsplit=xnuma_fsplit if split_buckets else 2,
         _xnuma_modes=dict(split_modes) if split_buckets else {},
+        _cached_knobs=cached_knobs,
     )
     return workspace
 
@@ -1548,16 +1606,14 @@ def _xnuma_owner_combine(config, kernel_config, bucket: int) -> bool:
     from moe_sm120_nvfp4_split.runtime.green_context import query_sm_resource_info
 
     eligible = (
-        config.numerical_contract == "owner_bf16"
-        and config.tensor_parallel_size == 1
+        config.tensor_parallel_size == 1
         and not kernel_config.rank_local_combine
     )
     env = os.environ.get("MEGAMOE_XNUMA_OWNER_COMBINE", "")
     if env in ("0", "1"):
         if env == "1" and not eligible:
             raise ValueError(
-                "MEGAMOE_XNUMA_OWNER_COMBINE=1 needs the owner_bf16 contract, TP1 "
-                "and rank_local_combine off"
+                "MEGAMOE_XNUMA_OWNER_COMBINE=1 needs TP1 and rank_local_combine off"
             )
         return env == "1"
     if not eligible:

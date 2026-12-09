@@ -63,6 +63,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "mxfp4",
             "mxfp4_mxfp8",
             "sm120_mxfp4_mxfp8",
+            "sm120_nvfp4_cutedsl",
             "sm90_fp8_e4m3",
             "sm90_fp8_e5m2",
             "sm90_bf16",
@@ -93,7 +94,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--arch",
-        choices=("auto", "sm90", "sm100", "sm107"),
+        choices=("auto", "sm90", "sm100", "sm107", "sm120"),
         default="auto",
         help="backend family; auto selects sm107 on Rubin, sm100 otherwise; "
         "sm90_fp8_* / sm90_mxfp4 / sm90_int4 / sm90_bf16 dtypes select sm90",
@@ -110,6 +111,25 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--shared-expert",
         action="store_true",
         help="sm120_mxfp4_mxfp8: tune the in-kernel FP8 shared-expert variant",
+    )
+    parser.add_argument(
+        "--routes",
+        type=str,
+        default=None,
+        help="sm120_nvfp4_cutedsl: comma-separated routing distributions "
+        "(default: balanced,power_law)",
+    )
+    parser.add_argument(
+        "--cold-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="sm120_nvfp4_cutedsl: flush L2 between timed iterations (default: true)",
+    )
+    parser.add_argument(
+        "--export-tuned-table",
+        type=str,
+        default=None,
+        help="sm120_nvfp4_cutedsl: optional path to export winning entries as JSON",
     )
     parser.add_argument("--hidden", type=int, required=True)
     parser.add_argument(
@@ -363,6 +383,36 @@ def main(argv: Optional[List[str]] = None) -> int:
             ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_tuner", __package__
         )
         return tuner.run_tuning(args)
+    if args.dtype == "sm120_nvfp4_cutedsl":
+        if args.implementation != "default":
+            print(
+                f"--implementation {args.implementation} requires SM100",
+                file=sys.stderr,
+            )
+            return 2
+        if args.arch not in ("auto", "sm120"):
+            print(
+                "sm120_nvfp4_cutedsl requires --arch auto or sm120",
+                file=sys.stderr,
+            )
+            return 2
+        if args.shared_expert:
+            print(
+                "--shared-expert requires --dtype sm120_mxfp4_mxfp8",
+                file=sys.stderr,
+            )
+            return 2
+        tuner = importlib.import_module(
+            ".backends.mega.kernel.sm120.nvfp4_nvfp4_bf16_cutedsl.tuner",
+            __package__,
+        )
+        return tuner.run_tuning(args)
+    if args.arch == "sm120":
+        print(
+            f"--dtype {args.dtype} is unsupported on sm120 (use --dtype sm120_nvfp4_cutedsl)",
+            file=sys.stderr,
+        )
+        return 2
     if args.shared_expert:
         print("--shared-expert requires --dtype sm120_mxfp4_mxfp8", file=sys.stderr)
         return 2
