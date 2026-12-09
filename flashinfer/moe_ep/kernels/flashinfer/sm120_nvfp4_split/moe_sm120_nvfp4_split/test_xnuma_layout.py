@@ -2,7 +2,12 @@
 
 import unittest
 
-from .transport.xnuma_layout import MAX_SCATTER_Q, XnumaLayout, max_chunks
+import os
+from unittest import mock
+
+from .transport.xnuma_layout import (
+    MAX_SCATTER_Q, XnumaLayout, max_chunks, select_xnuma_direct_ret, select_xnuma_tile_fwd,
+)
 
 T32 = dict(world=8, n_cross=4, experts_per_rank=48, tokens_per_rank=32, topk=6, hidden=5120)
 
@@ -46,11 +51,12 @@ class XnumaChunkLayoutTests(unittest.TestCase):
             plain = XnumaLayout(**dict(T32, chunks=chunks))
             rlc = XnumaLayout(**dict(T32, chunks=chunks, rlc=True))
             o, q = plain.offsets, rlc.offsets
-            # Rank-local combine only appends its queues: every other region
-            # keeps its offset, so the non-RLC transport is unchanged.
-            for k in o:
-                if k not in ("rlcn", "rscr", "oslot", "ostate", "end"):
-                    self.assertEqual(o[k], q[k], k)
+            # Regions before stage keep exact offsets; rlc compacts ret/stage to ceil(T / fsplit) rows/CTA.
+            for k in ("inbox", "txrec", "dsig", "done", "txd", "txf", "k2cnt", "k2tot", "k2meta",
+                      "fscr", "sscr", "pscr", "ret"):
+                self.assertEqual(o[k], q[k], k)
+            self.assertEqual(rlc.ret_cta_slots, (32 + rlc.fsplit - 1) // rlc.fsplit)
+            self.assertLessEqual(q["stage"], o["stage"])
             self.assertEqual(o["end"], o["rlcq"])
             self.assertGreaterEqual(q["rlcn"] - q["rlcq"], 8 * 32 * 8)
             self.assertGreaterEqual(q["rscr"] - q["rlcn"], 8 * 4)
@@ -65,8 +71,10 @@ class XnumaChunkLayoutTests(unittest.TestCase):
             oc = XnumaLayout(**dict(T32, fsplit=fs, ocomb=True))
             o, q = plain.offsets, oc.offsets
             for k in ("inbox", "txrec", "dsig", "done", "txd", "txf", "k2cnt", "k2tot", "k2meta",
-                      "fscr", "sscr", "ret", "stage", "pstage", "rlcq", "rlcn", "rscr"):
+                      "fscr", "sscr", "ret"):
                 self.assertEqual(o[k], q[k], k)
+            self.assertEqual(oc.ret_cta_slots, (32 + fs - 1) // fs)
+            self.assertLessEqual(q["stage"], o["stage"])
             tl = (32 + fs - 1) // fs
             self.assertEqual(oc.ocomb_tokens, tl)
             self.assertGreaterEqual(q["oslot"] - q["rscr"], 4 * MAX_SCATTER_Q * 16 * 4)
@@ -76,6 +84,43 @@ class XnumaChunkLayoutTests(unittest.TestCase):
             self.assertGreaterEqual(oc.scratch_bytes // 4 - 8, 32)
         with self.assertRaises(ValueError):
             XnumaLayout(**dict(T32, rlc=True, ocomb=True))
+
+
+    def test_tile_fwd_and_direct_ret_layout(self):
+        for fs in (1, 2, 4):
+            plain = XnumaLayout(**dict(T32, tokens_per_rank=256, fsplit=fs))
+            tf = XnumaLayout(**dict(T32, tokens_per_rank=256, fsplit=fs, tile_fwd=True))
+            dr = XnumaLayout(**dict(T32, tokens_per_rank=256, fsplit=fs, tile_fwd=True, direct_ret=True))
+            self.assertEqual(tf.ret_cta_slots, (tf.max_routes + fs - 1) // fs)
+            if fs > 1:
+                self.assertLess(tf.reserved_bytes, plain.reserved_bytes)
+            self.assertEqual(dr.ret_cta_slots, 0)
+            self.assertEqual(dr.ret_stride, 0)
+            self.assertEqual(dr.offsets["stage"], dr.offsets["ret"])
+            self.assertEqual(dr.offsets["pstage"], dr.offsets["ret"])
+            self.assertLess(dr.reserved_bytes, tf.reserved_bytes)
+        with self.assertRaises(ValueError):
+            XnumaLayout(**dict(T32, tile_fwd=False, direct_ret=True))
+        with self.assertRaises(ValueError):
+            XnumaLayout(**dict(T32, tile_fwd=True, rlc=True, direct_ret=True))
+        with self.assertRaises(ValueError):
+            XnumaLayout(**dict(T32, tile_fwd=True, ocomb=True, direct_ret=True))
+        with self.assertRaises(ValueError):
+            XnumaLayout(**dict(T32, tile_fwd=True, pack=True, direct_ret=True))
+
+    def test_select_xnuma_direct_ret_env(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MEGAMOE_XNUMA_DIRECT_RET", None)
+            self.assertFalse(select_xnuma_direct_ret(tile_fwd=True))
+        with mock.patch.dict(os.environ, {"MEGAMOE_XNUMA_DIRECT_RET": "1"}):
+            self.assertTrue(select_xnuma_direct_ret(tile_fwd=True))
+            self.assertFalse(select_xnuma_direct_ret(tile_fwd=False))
+            self.assertFalse(select_xnuma_direct_ret(tile_fwd=True, rlc=True))
+            self.assertFalse(select_xnuma_direct_ret(tile_fwd=True, ocomb=True))
+            self.assertFalse(select_xnuma_direct_ret(tile_fwd=True, pack=True))
+        with mock.patch.dict(os.environ, {"MEGAMOE_XNUMA_TILE_FWD": "1"}):
+            self.assertTrue(select_xnuma_tile_fwd(8, 16))
+            self.assertFalse(select_xnuma_tile_fwd(8, 16, rlc=True))
 
 
 if __name__ == "__main__":

@@ -83,7 +83,7 @@ import torch
 from cuda.bindings import driver as cuda
 from cutlass.cutlass_dsl import Float32, Int32, Int64
 
-from .xnuma_layout import CSCR_SMALL, MAX_SCATTER_Q, SENDER_THREADS, TXC_STRIDE, XnumaLayout
+from .xnuma_layout import CSCR_SMALL, MAX_SCATTER_Q, SENDER_THREADS, TXC_STRIDE, XnumaLayout, select_xnuma_tile_fwd
 
 
 def _up4k(value: int) -> int:
@@ -220,7 +220,9 @@ class XnumaTransport:
             raise ValueError("xnuma region layout does not cover the call layout")
         if ((layout.pack and not region.pack) or (layout.chunks and layout.chunks != region.chunks)
                 or (layout.ocomb and not region.ocomb) or (layout.rflags and not region.rflags)
-                or layout.rlc or region.rlc):
+                or layout.rlc or region.rlc
+                or (layout.direct_ret != region.direct_ret)
+                or (region.ret_stride < layout.ret_stride)):
             raise ValueError("xnuma region layout does not cover the call's dispatch / combine mode")
         self.region = region
         shadow = session.shadow
@@ -301,7 +303,7 @@ class XnumaTransport:
                     and sf_off + layout.pack_small_bytes <= self.span_bytes):
                 raise RuntimeError("xnuma pack: unsupported input span layout")
 
-        stride = region.max_routes * region.slot_bytes
+        stride = region.ret_stride
         rows = []
         for j, peer in enumerate(self.cross):
             mine_on_peer = shadow.segment_of(peer, me) - 1  # my slot index on that peer
@@ -366,20 +368,13 @@ class XnumaTransport:
         )
         # Per-tile streaming return queue (Opt 2b): K2 pushes each completed
         # N-tile's cross-NUMA routes as soon as all hidden_tiles finish.
-        _tf_env = os.environ.get("MEGAMOE_XNUMA_TILE_FWD")
-        if _tf_env is not None:
-            _tf_req = _tf_env != "0"
-        else:
-            _tf_req = (
-                (not layout.rlc)
-                and (not layout.ocomb)
-                and (
-                    layout.tokens_per_rank >= 32
-                    or (layout.world >= 16 and layout.tokens_per_rank >= 16)
-                    or (layout.world <= 8 and layout.tokens_per_rank <= 16)
-                )
-            )
-        self._tile_fwd = bool(_tf_req and not layout.rlc and not layout.ocomb)
+        self._tile_fwd = select_xnuma_tile_fwd(
+            layout.world, layout.tokens_per_rank, layout.rlc, layout.ocomb
+        )
+        if layout.tile_fwd and not self._tile_fwd:
+            raise RuntimeError("XnumaLayout.tile_fwd=True but forwarder_tile_kernel is disabled")
+        if layout.direct_ret and not self._tile_fwd:
+            raise RuntimeError("XnumaLayout.direct_ret=True requires forwarder_tile_kernel")
         if self._tile_fwd:
             self.tile_retq = torch.zeros(
                 (layout.world, layout.max_routes), dtype=torch.int64, device="cuda"
@@ -526,7 +521,8 @@ class XnumaTransport:
         REC_I32, REC_B = L.record_i32, L.record_bytes
         REC_S = RG.record_stride  # inbox / txrec slot stride (shared-region placement)
         ROW, SLOT, MAXR = L.row_bytes, L.slot_bytes, L.max_routes
-        STRIDE = RG.max_routes * SLOT  # return / stage slot stride (shared-region placement)
+        STRIDE = RG.ret_stride  # return / stage slot stride (shared-region placement)
+        DIRECT_RET = bool(L.direct_ret)
         REGIONS = self.input_regions
         SPAN_LO, SPAN_B = self.span_lo, self.span_bytes
         SPAN_SEG_OFF = self.span_seg_off
@@ -2034,93 +2030,192 @@ class XnumaTransport:
             i = Int32(0)
             committed = Int32(0)
             word = Int64(A["txf"]) + Int64(b) * Int64(8)
-            while i < nmine:
+            if cutlass.const_expr(DIRECT_RET):
                 if tid == Int32(0):
-                    n = Int32(0)
-                    go = Int32(1)
-                    while go == Int32(1):
-                        qidx = h + Int32(FS) * (i + n)
-                        ev = cute.arch.load(
-                            ptr(
+                    sent_cnt = Int32(0)
+                    while i < nmine:
+                        n = Int32(0)
+                        go = Int32(1)
+                        while go == Int32(1):
+                            qidx = h + Int32(FS) * (i + n)
+                            ev = cute.arch.load(
+                                ptr(
+                                    Int64,
+                                    Int64(TILE_RETQ)
+                                    + (Int64(source) * Int64(MAXR) + Int64(qidx))
+                                    * Int64(8),
+                                    8,
+                                ),
                                 Int64,
-                                Int64(TILE_RETQ)
-                                + (Int64(source) * Int64(MAXR) + Int64(qidx))
-                                * Int64(8),
-                                8,
-                            ),
-                            Int64,
-                            sem="acquire",
-                            scope="gpu",
-                        )
-                        if (ev >> Int64(32)) == tag:
-                            scr[n] = Int32(ev & Int64(0xFFFFFFFF))
-                            n = n + Int32(1)
-                            if i + n >= nmine:
-                                go = Int32(0)
-                            if n >= Int32(TILE_FWD_B):
-                                go = Int32(0)
-                        else:
-                            go = Int32(0)
-                    scr[TILE_FWD_B] = n
-                cute.arch.barrier(barrier_id=0, number_of_threads=128)
-                n_all = scr[TILE_FWD_B]
-                if n_all > Int32(0):
-                    pos = Int32(0)
-                    while pos < n_all:
-                        srcs = []
-                        dsts = []
-                        for r in cutlass.range_constexpr(RB_COPY):
-                            pr = pos + Int32(r)
-                            if pr >= n_all:
-                                pr = pos
-                            v = Int64(scr[pr])
-                            slot = stage + Int64(i + pr) * Int64(SLOT)
-                            if tid == Int32(0):
-                                cute.arch.store(
-                                    ptr(Int64, slot, 8),
-                                    v,
-                                    sem="relaxed",
-                                    scope="gpu",
-                                )
-                            srcs.append(shadow_comb + v * Int64(ROW))
-                            dsts.append(slot + Int64(16))
-                        copy_rows(dsts, srcs, tid)
-                        nb = n_all - pos
-                        if nb > Int32(RB_COPY):
-                            nb = Int32(RB_COPY)
-                        pos = pos + nb
-                    is_final = Int32(0)
-                    if i + n_all == nmine:
-                        is_final = Int32(1)
-                    if cutlass.const_expr(FWD_FUSED_COMMIT):
-                        if is_final == Int32(1):
-                            if tid == Int32(0):
-                                cute.arch.store(
-                                    ptr(Int64, word, 8),
-                                    epoch,
-                                    sem="relaxed",
-                                    scope="gpu",
-                                )
-                    cute.arch.fence_acq_rel_sys()
-                    cute.arch.barrier(barrier_id=0, number_of_threads=128)
-                    pstamp(tid, "fwd_first_put")
-                    pstamp(tid, "fwd_last_put")
-                    nbytes = Int64(n_all) * Int64(SLOT)
-                    if cutlass.const_expr(FWD_FUSED_COMMIT):
-                        if is_final == Int32(1):
-                            gin.put_fused(
-                                fw,
-                                u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                u8(stage + Int64(i) * Int64(SLOT), nbytes),
-                                cute.make_tensor(
-                                    ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)
-                                ),
-                                cute.make_tensor(
-                                    ptr(Int64, word, 8), cute.make_layout(1)
-                                ),
-                                source,
+                                sem="acquire",
+                                scope="gpu",
                             )
-                            committed = Int32(1)
+                            if (ev >> Int64(32)) == tag:
+                                scr[n] = Int32(ev & Int64(0xFFFFFFFF))
+                                n = n + Int32(1)
+                                if i + n >= nmine:
+                                    go = Int32(0)
+                                if n >= Int32(TILE_FWD_B):
+                                    go = Int32(0)
+                            else:
+                                go = Int32(0)
+                        if n > Int32(0):
+                            is_final = Int32(0)
+                            if i + n == nmine:
+                                is_final = Int32(1)
+                            if cutlass.const_expr(FWD_FUSED_COMMIT):
+                                if is_final == Int32(1):
+                                    cute.arch.store(
+                                        ptr(Int64, word, 8),
+                                        epoch,
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                            cute.arch.fence_acq_rel_sys()
+                            pstamp(tid, "fwd_first_put")
+                            pstamp(tid, "fwd_last_put")
+                            pr = Int32(0)
+                            while pr < n:
+                                v = Int64(scr[pr])
+                                is_last_row = Int32(0)
+                                if is_final == Int32(1):
+                                    if pr + Int32(1) == n:
+                                        is_last_row = Int32(1)
+                                if cutlass.const_expr(FWD_FUSED_COMMIT):
+                                    if is_last_row == Int32(1):
+                                        gin.put_fused_thread0(
+                                            fw,
+                                            u8(Int64(CO) + v * Int64(ROW), Int64(ROW)),
+                                            u8(shadow_comb + v * Int64(ROW), Int64(ROW)),
+                                            cute.make_tensor(
+                                                ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)
+                                            ),
+                                            cute.make_tensor(
+                                                ptr(Int64, word, 8), cute.make_layout(1)
+                                            ),
+                                            source,
+                                        )
+                                        committed = Int32(1)
+                                    else:
+                                        gin.put_nbi_thread0(
+                                            fw,
+                                            u8(Int64(CO) + v * Int64(ROW), Int64(ROW)),
+                                            u8(shadow_comb + v * Int64(ROW), Int64(ROW)),
+                                            source,
+                                        )
+                                else:
+                                    gin.put_nbi_thread0(
+                                        fw,
+                                        u8(Int64(CO) + v * Int64(ROW), Int64(ROW)),
+                                        u8(shadow_comb + v * Int64(ROW), Int64(ROW)),
+                                        source,
+                                    )
+                                sent_cnt = sent_cnt + Int32(1)
+                                if (sent_cnt & Int32(255)) == Int32(0):
+                                    if is_last_row == Int32(0):
+                                        gin.quiet_thread0(fw)
+                                pr = pr + Int32(1)
+                            i = i + n
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                if tid == Int32(0):
+                    scr[0] = committed
+                cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                committed = scr[0]
+            else:
+                while i < nmine:
+                    if tid == Int32(0):
+                        n = Int32(0)
+                        go = Int32(1)
+                        while go == Int32(1):
+                            qidx = h + Int32(FS) * (i + n)
+                            ev = cute.arch.load(
+                                ptr(
+                                    Int64,
+                                    Int64(TILE_RETQ)
+                                    + (Int64(source) * Int64(MAXR) + Int64(qidx))
+                                    * Int64(8),
+                                    8,
+                                ),
+                                Int64,
+                                sem="acquire",
+                                scope="gpu",
+                            )
+                            if (ev >> Int64(32)) == tag:
+                                scr[n] = Int32(ev & Int64(0xFFFFFFFF))
+                                n = n + Int32(1)
+                                if i + n >= nmine:
+                                    go = Int32(0)
+                                if n >= Int32(TILE_FWD_B):
+                                    go = Int32(0)
+                            else:
+                                go = Int32(0)
+                        scr[TILE_FWD_B] = n
+                    cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                    n_all = scr[TILE_FWD_B]
+                    if n_all > Int32(0):
+                        pos = Int32(0)
+                        while pos < n_all:
+                            srcs = []
+                            dsts = []
+                            for r in cutlass.range_constexpr(RB_COPY):
+                                pr = pos + Int32(r)
+                                if pr >= n_all:
+                                    pr = pos
+                                v = Int64(scr[pr])
+                                slot = stage + Int64(i + pr) * Int64(SLOT)
+                                if tid == Int32(0):
+                                    cute.arch.store(
+                                        ptr(Int64, slot, 8),
+                                        v,
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                                srcs.append(shadow_comb + v * Int64(ROW))
+                                dsts.append(slot + Int64(16))
+                            copy_rows(dsts, srcs, tid)
+                            nb = n_all - pos
+                            if nb > Int32(RB_COPY):
+                                nb = Int32(RB_COPY)
+                            pos = pos + nb
+                        is_final = Int32(0)
+                        if i + n_all == nmine:
+                            is_final = Int32(1)
+                        if cutlass.const_expr(FWD_FUSED_COMMIT):
+                            if is_final == Int32(1):
+                                if tid == Int32(0):
+                                    cute.arch.store(
+                                        ptr(Int64, word, 8),
+                                        epoch,
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                        cute.arch.fence_acq_rel_sys()
+                        cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                        pstamp(tid, "fwd_first_put")
+                        pstamp(tid, "fwd_last_put")
+                        nbytes = Int64(n_all) * Int64(SLOT)
+                        if cutlass.const_expr(FWD_FUSED_COMMIT):
+                            if is_final == Int32(1):
+                                gin.put_fused(
+                                    fw,
+                                    u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
+                                    u8(stage + Int64(i) * Int64(SLOT), nbytes),
+                                    cute.make_tensor(
+                                        ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)
+                                    ),
+                                    cute.make_tensor(
+                                        ptr(Int64, word, 8), cute.make_layout(1)
+                                    ),
+                                    source,
+                                )
+                                committed = Int32(1)
+                            else:
+                                gin.put_nbi_block(
+                                    fw,
+                                    u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
+                                    u8(stage + Int64(i) * Int64(SLOT), nbytes),
+                                    source,
+                                )
                         else:
                             gin.put_nbi_block(
                                 fw,
@@ -2128,15 +2223,8 @@ class XnumaTransport:
                                 u8(stage + Int64(i) * Int64(SLOT), nbytes),
                                 source,
                             )
-                    else:
-                        gin.put_nbi_block(
-                            fw,
-                            u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                            u8(stage + Int64(i) * Int64(SLOT), nbytes),
-                            source,
-                        )
-                cute.arch.barrier(barrier_id=0, number_of_threads=128)
-                i = i + n_all
+                    cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                    i = i + n_all
             if committed == Int32(0):
                 gin.fence()
                 if tid == Int32(0):
@@ -2231,41 +2319,42 @@ class XnumaTransport:
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
             pstamp(tid, "scatter_wait")
             cute.arch.fence_acq_rel_sys()
-            rec = cute.make_tensor(ptr(Int32, Int64(A["txrec"]) + Int64(j) * Int64(REC_S), 4), cute.make_layout(REC_I32))
-            for hh in cutlass.range_constexpr(FS):
-                n = Int32(0)
-                if cutlass.const_expr(OC):
-                    n = DH[hh]
-                elif cutlass.const_expr(RLC):
-                    if D > Int32(hh):
-                        n = (D - Int32(hh) + Int32(FS - 1)) // Int32(FS)
-                elif cutlass.const_expr(TILE_FWD):
-                    tot_r = Int32(0)
-                    for e in cutlass.range_constexpr(E):
-                        tot_r = tot_r + rec[e]
-                    if tot_r > Int32(hh):
-                        n = (tot_r - Int32(hh) + Int32(FS - 1)) // Int32(FS)
-                else:
-                    for e in cutlass.range_constexpr(E):
-                        if cutlass.const_expr(e % FS == hh):
-                            n = n + rec[e]
-                ret = Int64(A["ret"]) + (Int64(j) * Int64(FS) + Int64(hh)) * Int64(STRIDE)
-                k = q4
-                while k < n:
-                    # RB_COPY rows (k, k + SQ, ...) per pass; rows past the
-                    # end repeat row k (identical rewrite).
-                    srcs = []
-                    dsts = []
-                    for r in cutlass.range_constexpr(RB_COPY):
-                        kk = k + Int32(SQ * r)
-                        if kk >= n:
-                            kk = k
-                        rslot = ret + Int64(kk) * Int64(SLOT)
-                        vv = cute.arch.load(ptr(Int64, rslot, 8), Int64, sem="relaxed", scope="gpu")
-                        srcs.append(rslot + Int64(16))
-                        dsts.append(Int64(CO) + vv * Int64(ROW))
-                    copy_rows(dsts, srcs, tid)
-                    k = k + Int32(SQ * RB_COPY)
+            if cutlass.const_expr(not DIRECT_RET):
+                rec = cute.make_tensor(ptr(Int32, Int64(A["txrec"]) + Int64(j) * Int64(REC_S), 4), cute.make_layout(REC_I32))
+                for hh in cutlass.range_constexpr(FS):
+                    n = Int32(0)
+                    if cutlass.const_expr(OC):
+                        n = DH[hh]
+                    elif cutlass.const_expr(RLC):
+                        if D > Int32(hh):
+                            n = (D - Int32(hh) + Int32(FS - 1)) // Int32(FS)
+                    elif cutlass.const_expr(TILE_FWD):
+                        tot_r = Int32(0)
+                        for e in cutlass.range_constexpr(E):
+                            tot_r = tot_r + rec[e]
+                        if tot_r > Int32(hh):
+                            n = (tot_r - Int32(hh) + Int32(FS - 1)) // Int32(FS)
+                    else:
+                        for e in cutlass.range_constexpr(E):
+                            if cutlass.const_expr(e % FS == hh):
+                                n = n + rec[e]
+                    ret = Int64(A["ret"]) + (Int64(j) * Int64(FS) + Int64(hh)) * Int64(STRIDE)
+                    k = q4
+                    while k < n:
+                        # RB_COPY rows (k, k + SQ, ...) per pass; rows past the
+                        # end repeat row k (identical rewrite).
+                        srcs = []
+                        dsts = []
+                        for r in cutlass.range_constexpr(RB_COPY):
+                            kk = k + Int32(SQ * r)
+                            if kk >= n:
+                                kk = k
+                            rslot = ret + Int64(kk) * Int64(SLOT)
+                            vv = cute.arch.load(ptr(Int64, rslot, 8), Int64, sem="relaxed", scope="gpu")
+                            srcs.append(rslot + Int64(16))
+                            dsts.append(Int64(CO) + vv * Int64(ROW))
+                        copy_rows(dsts, srcs, tid)
+                        k = k + Int32(SQ * RB_COPY)
             cute.arch.fence_acq_rel_gpu()
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
             if cutlass.const_expr(FUSE_BUMP):
@@ -2402,42 +2491,43 @@ class XnumaTransport:
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 pstamp(tid, "scatter_wait")
                 cute.arch.fence_acq_rel_sys()
-                rec = cute.make_tensor(
-                    ptr(Int32, Int64(A["txrec"]) + Int64(j) * Int64(REC_S), 4),
-                    cute.make_layout(REC_I32),
-                )
-                ret_ptrs_w = cute.make_tensor(
-                    ptr(Int64, Int64(RET_PTRS), 8), cute.make_layout(MAXR)
-                )
-                for hh in cutlass.range_constexpr(FS):
-                    n = Int32(0)
-                    if cutlass.const_expr(OC):
-                        n = DH[hh]
-                    elif cutlass.const_expr(TILE_FWD):
-                        tot_r = Int32(0)
-                        for e in cutlass.range_constexpr(E):
-                            tot_r = tot_r + rec[e]
-                        if tot_r > Int32(hh):
-                            n = (tot_r - Int32(hh) + Int32(FS - 1)) // Int32(FS)
-                    else:
-                        for e in cutlass.range_constexpr(E):
-                            if cutlass.const_expr(e % FS == hh):
-                                n = n + rec[e]
-                    ret = (
-                        Int64(A["ret"])
-                        + (Int64(j) * Int64(FS) + Int64(hh)) * Int64(STRIDE)
+                if cutlass.const_expr(not DIRECT_RET):
+                    rec = cute.make_tensor(
+                        ptr(Int32, Int64(A["txrec"]) + Int64(j) * Int64(REC_S), 4),
+                        cute.make_layout(REC_I32),
                     )
-                    kk = tid
-                    while kk < n:
-                        rslot = ret + Int64(kk) * Int64(SLOT)
-                        vv = cute.arch.load(
-                            ptr(Int64, rslot, 8),
-                            Int64,
-                            sem="relaxed",
-                            scope="gpu",
+                    ret_ptrs_w = cute.make_tensor(
+                        ptr(Int64, Int64(RET_PTRS), 8), cute.make_layout(MAXR)
+                    )
+                    for hh in cutlass.range_constexpr(FS):
+                        n = Int32(0)
+                        if cutlass.const_expr(OC):
+                            n = DH[hh]
+                        elif cutlass.const_expr(TILE_FWD):
+                            tot_r = Int32(0)
+                            for e in cutlass.range_constexpr(E):
+                                tot_r = tot_r + rec[e]
+                            if tot_r > Int32(hh):
+                                n = (tot_r - Int32(hh) + Int32(FS - 1)) // Int32(FS)
+                        else:
+                            for e in cutlass.range_constexpr(E):
+                                if cutlass.const_expr(e % FS == hh):
+                                    n = n + rec[e]
+                        ret = (
+                            Int64(A["ret"])
+                            + (Int64(j) * Int64(FS) + Int64(hh)) * Int64(STRIDE)
                         )
-                        ret_ptrs_w[Int32(vv)] = rslot + Int64(16)
-                        kk = kk + Int32(128)
+                        kk = tid
+                        while kk < n:
+                            rslot = ret + Int64(kk) * Int64(SLOT)
+                            vv = cute.arch.load(
+                                ptr(Int64, rslot, 8),
+                                Int64,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                            ret_ptrs_w[Int32(vv)] = rslot + Int64(16)
+                            kk = kk + Int32(128)
 
             @cute.jit
             def scatter_index(stream: cuda.CUstream):
@@ -2587,7 +2677,7 @@ class XnumaTransport:
                                     own = exp // Int32(E)
                                     if ((Int32(cross_mask) >> own) & Int32(1)) != Int32(0):
                                         sidx = token_idx * Int32(TOPK) + Int32(k)
-                                        raddr = ret_ptrs_r[sidx]
+                                        raddr = (Int64(CO) + Int64(sidx) * Int64(ROW)) if cutlass.const_expr(DIRECT_RET) else ret_ptrs_r[sidx]
                                         in_t = cute.make_tensor(
                                             ptr(cutlass.BFloat16, raddr + Int64(base_h) * Int64(2), 16),
                                             cute.make_layout(8),
@@ -2620,8 +2710,9 @@ class XnumaTransport:
                                     own = exp // Int32(E)
                                     sidx = token_idx * Int32(TOPK) + Int32(k)
                                     raddr = Int64(CO) + Int64(sidx) * Int64(ROW)
-                                    if ((Int32(cross_mask) >> own) & Int32(1)) != Int32(0):
-                                        raddr = ret_ptrs_r[sidx]
+                                    if cutlass.const_expr(not DIRECT_RET):
+                                        if ((Int32(cross_mask) >> own) & Int32(1)) != Int32(0):
+                                            raddr = ret_ptrs_r[sidx]
                                     in_t = cute.make_tensor(
                                         ptr(cutlass.BFloat16, raddr + Int64(base_h) * Int64(2), 16),
                                         cute.make_layout(8),

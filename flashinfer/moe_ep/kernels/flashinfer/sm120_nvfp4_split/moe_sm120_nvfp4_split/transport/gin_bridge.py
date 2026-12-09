@@ -52,8 +52,10 @@ def initialize(context, arena_bytes, shadow=None, reserved_bytes=0):
  if shadow is not None:
   if not network:raise ValueError('shadow segments need the GIN network session')
   if shadow.world!=world or shadow.rank!=rank:raise ValueError('shadow layout does not match the EP world')
-  SHADOW=shadow;SEGMENT0=(capacity+int(reserved_bytes)+_ALIGN-1)//_ALIGN*_ALIGN
-  RESERVED_BYTES=SEGMENT0-capacity;total=SEGMENT0+capacity*shadow.num_cross
+  SHADOW=shadow
+  SEGMENT0=(capacity+int(reserved_bytes)+4095)//4096*4096
+  RESERVED_BYTES=SEGMENT0-capacity
+  total=((SEGMENT0+capacity*shadow.num_cross)+_ALIGN-1)//_ALIGN*_ALIGN
  with torch.cuda.use_mem_pool(POOL):ARENA=torch.empty((total,),dtype=torch.uint8,device='cuda')
  assert ARENA.data_ptr()%4096==0
  check(HOST.eq_register(HANDLE,ARENA.data_ptr(),ARENA.numel()))
@@ -240,6 +242,16 @@ def put_nbi_thread0(obj,dst,src,peer):
   put_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1],peer,dst.iterator.toint(),src.iterator.toint(),Int64(cute.size(src))*Int64(src.element_type.width//8),Int32(0))
 
 fused_ffi=cute.ffi(name='megamoe_gin_put_commit',params_types=[Int64,Int32,Int32,Int32,Int64,Int64,Int64,Int64,Int64])
+@cute.jit
+def put_fused_thread0(obj,dst,src,signal_dst,signal_src,peer):
+ if cute.arch.thread_idx()[0]==Int32(0):
+  fused_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1],peer,dst.iterator.toint(),src.iterator.toint(),Int64(cute.size(src))*Int64(src.element_type.width//8),signal_dst.iterator.toint(),signal_src.iterator.toint())
+
+@cute.jit
+def quiet_thread0(obj):
+ if cutlass.const_expr(obj.gin_enabled):
+  if cute.arch.thread_idx()[0]==Int32(0):flush_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1])
+
 @cute.jit
 def put_fused(obj,dst,src,signal_dst,signal_src,peer):
  cute.arch.barrier(barrier_id=0,number_of_threads=128)

@@ -688,11 +688,17 @@ class MegaMoESm120Nvfp4Frontend:
         from types import SimpleNamespace
 
         from moe_sm120_nvfp4_split.transport.xnuma import XnumaTransport
-        from moe_sm120_nvfp4_split.transport.xnuma_layout import XnumaLayout
+        from moe_sm120_nvfp4_split.transport.xnuma_layout import (
+            XnumaLayout,
+            select_xnuma_tile_fwd,
+        )
 
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
         pack, chunks, ocomb = workspace._xnuma_modes[bucket]
+        tile_fwd = select_xnuma_tile_fwd(
+            cfg.world_size, bucket, rlc=False, ocomb=ocomb
+        )
         fused = bool(
             getattr(spec.kernel, "fused_single_kernel", False)
             and bundle.k2 is None
@@ -710,6 +716,8 @@ class MegaMoESm120Nvfp4Frontend:
             pack=pack,
             chunks=chunks,
             ocomb=ocomb,
+            tile_fwd=tile_fwd,
+            direct_ret=region.direct_ret,
         )
         inputs = (
             workspace.x[:bucket],
@@ -1355,7 +1363,11 @@ def allocate_workspace(
     shadow_bytes = reserved_bytes = 0
     if split_buckets:
         from moe_sm120_nvfp4_split.transport.shadow import ShadowLayout
-        from moe_sm120_nvfp4_split.transport.xnuma_layout import XnumaLayout
+        from moe_sm120_nvfp4_split.transport.xnuma_layout import (
+            XnumaLayout,
+            select_xnuma_direct_ret,
+            select_xnuma_tile_fwd,
+        )
 
         shadow = ShadowLayout.from_topology(topology, config.rank)
         xnuma_fsplit = _uniform_xnuma_fsplit(split_fsplits)
@@ -1366,6 +1378,25 @@ def allocate_workspace(
             shadow.num_cross,
             config.local_experts,
         )
+        any_pack = any(mode[0] for mode in split_modes.values())
+        any_ocomb = any(mode[2] for mode in split_modes.values())
+        bucket_tile_fwd = {
+            b: select_xnuma_tile_fwd(
+                config.world_size, b, rlc=False, ocomb=split_modes[b][2]
+            )
+            for b in split_buckets
+        }
+        all_tile_fwd = all(bucket_tile_fwd.values())
+        any_non_ocomb_tile_fwd = any(
+            bucket_tile_fwd[b] for b in split_buckets if not split_modes[b][2]
+        )
+        any_plain = any(
+            not bucket_tile_fwd[b] and not split_modes[b][2] for b in split_buckets
+        )
+        region_tile_fwd = (all_tile_fwd or any_non_ocomb_tile_fwd) and not any_plain
+        region_direct_ret = select_xnuma_direct_ret(
+            tile_fwd=all_tile_fwd, rlc=False, ocomb=any_ocomb, pack=any_pack
+        )
         region = XnumaLayout(
             fsplit=xnuma_fsplit,
             world=config.world_size,
@@ -1374,9 +1405,11 @@ def allocate_workspace(
             tokens_per_rank=max(split_buckets),
             topk=config.num_topk,
             hidden=config.hidden,
-            pack=any(mode[0] for mode in split_modes.values()),
+            pack=any_pack,
             chunks=max(mode[1] for mode in split_modes.values()),
-            ocomb=any(mode[2] for mode in split_modes.values()),
+            ocomb=any_ocomb,
+            tile_fwd=region_tile_fwd,
+            direct_ret=region_direct_ret,
         )
         reserved_bytes = region.reserved_bytes
         # Shadows cover the inputs and output, then each p2p_split bucket's

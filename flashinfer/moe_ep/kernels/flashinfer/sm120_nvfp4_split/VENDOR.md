@@ -166,3 +166,9 @@ dispatch, owner combine, owner_bf16 default.
 ### 2026-12-08 Sync — Standalone `9ff486ec..8b38335e` (ABI 2814542181120)
 - Synced standalone `hanyueh/sm120-nvfp4-split` through commit `8b38335e` (B3 fused single-kernel decode for `p2p_split` `T <= 16` with `s=8, c=1` and 10-stage SMEM cap lift; PDL graph edge upgrades `K1 -> K2_drain` and `K1 -> fwd`; per-tile streaming return `tile_fwd` enabled at `T >= 32` and fused `T <= 16`; `t=0` FC1 weight L2 prefetch in xnuma sender; flagged records `rflags` support; warp-specialized sender).
 - Updated `runtime.py` shim and `runtime/green_context.py` for fused single-kernel `p2p_split` execution (`skip_green_binding`, `early_forwarder`, `xnuma_t0_pf`, `tile_fwd` wiring) while preserving FlashInfer outer CUDA-graph child-node capture and shared-region `xnuma` deviations.
+
+### 2026-12-09 Sync — Standalone `8b38335e..5d1bfdb0` (ABI 2814542191120)
+- P0 VRAM fix: replaced `shared::cluster` with `shared::cta` in `support/src/ptx_helpers.py` and shipped `-DNDEBUG` `gin_device.bc` (`build_manifest.json`), eliminating `__cuda_syscall_cp_async_bulk_unicast` / `__assertfail` stack bloat.
+- P1 VRAM fix: compacted `XnumaLayout.ret_cta_slots` / `ret_stride` for `tile_fwd`, `ocomb`, and `rlc`, and 4 KiB page-aligned `gin_bridge.py` `SEGMENT0`.
+- Opt-in low-VRAM `MEGAMOE_XNUMA_DIRECT_RET=1` (`put_fused_thread0` / `quiet_thread0`, `ret_stride == 0` when all workspace buckets use `tile_fwd` without `ocomb`/`pack`).
+- Vendored shared pure-Python `tuning_space.py` for offline tuning parity with standalone `tune_table.py`.
