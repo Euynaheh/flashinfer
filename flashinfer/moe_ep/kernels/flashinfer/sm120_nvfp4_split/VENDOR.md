@@ -172,3 +172,7 @@ dispatch, owner combine, owner_bf16 default.
 - P1 VRAM fix: compacted `XnumaLayout.ret_cta_slots` / `ret_stride` for `tile_fwd`, `ocomb`, and `rlc`, and 4 KiB page-aligned `gin_bridge.py` `SEGMENT0`.
 - Opt-in low-VRAM `MEGAMOE_XNUMA_DIRECT_RET=1` (`put_fused_thread0` / `quiet_thread0`, `ret_stride == 0` when all workspace buckets use `tile_fwd` without `ocomb`/`pack`).
 - Vendored shared pure-Python `tuning_space.py` for offline tuning parity with standalone `tune_table.py`.
+
+### 2026-12-18 Sync — Standalone `ba6ad1a2` (Single-Session Auto Bridge P2P)
+- Synced `transport/xnuma_bridge.py` (dense `counts[E] + lists[E][T]` record layout, adapted for FlashInfer exact `input_regions` slice copy, disjoint per-bucket `reserved_base_offset`, and runtime `fused_k3_out_addr`), `transport/gin_bridge.py`, `kernel_fc2_combine.py`, `runtime/parallelism.py`, `runtime/whole_graph.py`, `runtime/green_context.py`, and `transport/xnuma.py`.
+- Wired single-session automatic Bridge P2P (`MEGAMOE_XNUMA_BRIDGE_P2P=auto|1|0`, `MEGAMOE_XNUMA_BRIDGE_MAX_TOKENS=4`) into `flashinfer/moe_ep/shims/sm120/nvfp4_split_cutedsl/{comm.py, runtime.py}` so `T <= 4` buckets use Bridge P2P and `T >= 8` buckets use GIN within the same `PeerMemorySession`.

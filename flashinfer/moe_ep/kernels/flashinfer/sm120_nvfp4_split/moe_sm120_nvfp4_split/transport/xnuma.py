@@ -184,6 +184,8 @@ class XnumaK2TileFwdConfig:
     cross_mask: int
     hidden_tiles: int
     max_routes: int
+    bridge_slot_done_addr: int = 0
+    bridge_seg1_offset: int = 0
 
 # Flagged records: every 2**REFRESH_LOG2 calls the sender rewrites its whole
 # flagged region (unused words with the previous epoch's tag), so no receive

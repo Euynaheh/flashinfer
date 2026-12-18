@@ -490,6 +490,7 @@ class NativeGreenContextGraph:
     # p2p_split cross-NUMA transport (transport.xnuma.XnumaTransport) or None.
     _xnuma: Optional[Any] = None
     _xnuma_t0_pf: Optional[tuple[int, int]] = None
+    _xnuma_fused_k3_out_addr: int = 0
     _compute_ready: Optional[torch.cuda.Event] = None
     _jitter_rng: Optional[Any] = None
     _phase_events: Optional[list] = None
@@ -590,6 +591,7 @@ class NativeGreenContextGraph:
         xnuma: Optional[Any] = None,
         early_forwarder: bool = False,
         xnuma_t0_pf: Optional[tuple[int, int]] = None,
+        xnuma_fused_k3_out_addr: int = 0,
         skip_green_binding: bool = False,
     ) -> "NativeGreenContextGraph":
         """Rebind K1/K2 to Green Contexts; join K3 on the root stream."""
@@ -632,7 +634,10 @@ class NativeGreenContextGraph:
                 # K2's Green Context beside the K2 workers and returns each
                 # expert while K1 still runs.
                 forwarder_done = xnuma.launch_forwarder_from(capture_ready)
-            elif xnuma is not None:
+            elif (
+                xnuma is not None
+                and getattr(xnuma, "compiled_forwarder", None) is not None
+            ):
                 # Forked once K1 retired: K1's SMs are free and K2 is fully
                 # resident, so the polling forwarder never blocks persistent
                 # residency. K1-stream completion includes it.
@@ -787,17 +792,21 @@ class NativeGreenContextGraph:
                 if xnuma is not None and hasattr(xnuma, "layout")
                 else 0
             )
+            _has_fwd = bool(
+                xnuma is not None
+                and getattr(xnuma, "compiled_forwarder", None) is not None
+            )
             _pdl_k1_fwd_default = bool(
                 k1_comp is not None
                 and k2_drain_comp is not None
-                and xnuma is not None
+                and _has_fwd
                 and not early_forwarder
                 and _xnuma_tokens >= 128
             )
             pdl_k1_fwd = (
                 pdl_api
                 and k1_comp is not None
-                and xnuma is not None
+                and _has_fwd
                 and not early_forwarder
                 and pdl_toggle("MEGAMOE_PDL_K1_FWD", default=_pdl_k1_fwd_default)
             )
@@ -972,6 +981,7 @@ class NativeGreenContextGraph:
             _post_graph_finalizer=launch_k2_finalizer,
             _xnuma=xnuma,
             _xnuma_t0_pf=xnuma_t0_pf,
+            _xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
         )
 
     def _launch_post_graph(self) -> None:
@@ -982,8 +992,14 @@ class NativeGreenContextGraph:
         if _PHASES and not torch.cuda.is_current_stream_capturing():
             self._phase_mark()
         if self._xnuma is not None:
-            # p2p_split: copy the returned cross-NUMA rows before K3 reads them.
-            self._xnuma.before_k3(torch.cuda.current_stream())
+            # p2p_split: copy the returned cross-NUMA rows (or run fused bridge K3).
+            if self._xnuma_fused_k3_out_addr and getattr(self._xnuma, "is_bridge", False):
+                self._xnuma.before_k3(
+                    torch.cuda.current_stream(),
+                    fused_k3_out_addr=self._xnuma_fused_k3_out_addr,
+                )
+            else:
+                self._xnuma.before_k3(torch.cuda.current_stream())
         if _PHASES and not torch.cuda.is_current_stream_capturing():
             self._phase_mark()
         if self._post_graph_k3 is not None:

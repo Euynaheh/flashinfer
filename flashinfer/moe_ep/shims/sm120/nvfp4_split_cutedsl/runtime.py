@@ -30,6 +30,39 @@ _WARNED_DECODE_CAPACITY_FALLBACKS: set[int] = set()
 # (DSV4.1-Flash: ~0.38 GB at T=384, ~4 GB at T=4096), so only the decode
 # buckets qualify by default.
 P2P_SPLIT_MAX_TOKENS_ENV = "FLASHINFER_MEGAMOE_P2P_SPLIT_MAX_TOKENS"
+_BRIDGE_AUTO_MAX_TOKENS = 4
+
+
+def _xnuma_bridge_p2p_mode(p2p_split: bool) -> str:
+    """Bridge P2P policy for p2p_split (MEGAMOE_XNUMA_BRIDGE_P2P=auto|1|0)."""
+    if not p2p_split:
+        return "off"
+    raw = os.environ.get("MEGAMOE_XNUMA_BRIDGE_P2P", "auto").strip().lower()
+    if raw in ("0", "false", "off", "gin"):
+        return "off"
+    if raw in ("1", "true", "on", "force"):
+        return "force"
+    if raw in ("", "auto"):
+        return "auto"
+    raise ValueError(f"MEGAMOE_XNUMA_BRIDGE_P2P={raw!r}: expected auto, 1, or 0")
+
+
+def _xnuma_bridge_max_tokens() -> int:
+    raw = os.environ.get("MEGAMOE_XNUMA_BRIDGE_MAX_TOKENS", "").strip()
+    return int(raw) if raw else _BRIDGE_AUTO_MAX_TOKENS
+
+
+def _is_single_node_symmetric_2numa(topology: Any, shadow: Any) -> bool:
+    """True when EP spans 1 host and 2 symmetric P2P domains (EP8 4+4, EP16 8+8)."""
+    if topology is None or shadow is None or not getattr(topology, "peers", None):
+        return False
+    hosts = {p.host for p in topology.peers}
+    if len(hosts) != 1:
+        return False
+    domains = {p.p2p_domain for p in topology.peers}
+    if len(domains) != 2:
+        return False
+    return (shadow.world % 2 == 0) and (shadow.num_cross * 2 == shadow.world)
 
 
 def ep_layout(topology) -> tuple[int, int]:
@@ -313,6 +346,7 @@ class MegaMoESm120Nvfp4Workspace:
     _xnuma_fsplit: int = 2
     # p2p_split bucket -> (pack, chunks, owner combine) of its xnuma layout.
     _xnuma_modes: dict[int, tuple[bool, int, bool]] = field(default_factory=dict)
+    _xnuma_bridge_offsets: dict[int, int] = field(default_factory=dict)
     _cached_knobs: dict[int, dict[str, Any]] = field(default_factory=dict)
     _destroyed: bool = False
 
@@ -419,6 +453,23 @@ class MegaMoESm120Nvfp4Frontend:
     def _is_p2p_split(self, bucket: int) -> bool:
         backends = getattr(self.workspace, "_bucket_backends", None) or {}
         return backends.get(bucket) == "p2p_split"
+
+    def _use_xnuma_bridge(self, spec: Any = None) -> bool:
+        if not self._is_p2p_split(self.compile_bucket):
+            return False
+        session = getattr(self.workspace, "_comm_session", None)
+        if session is None or not getattr(session, "bridge_available", False):
+            return False
+        if self.compile_bucket not in self.workspace._xnuma_bridge_offsets:
+            return False
+        if spec is not None and spec.kernel.rank_local_combine:
+            return False
+        mode = _xnuma_bridge_p2p_mode(True)
+        if mode == "force":
+            return True
+        if mode == "auto":
+            return self.compile_bucket <= _xnuma_bridge_max_tokens()
+        return False
 
     def _heuristic_overrides(self, *, p2p_split: bool = False, bucket: int | None = None):
         import logging
@@ -602,7 +653,9 @@ class MegaMoESm120Nvfp4Frontend:
         network = self.workspace._executions[self.compile_bucket].network
         if network is None:
             base, offsets = compute_peer_offsets(
-                shared_workspace, self.config.world_size
+                shared_workspace,
+                self.config.world_size,
+                bridge=self._use_xnuma_bridge(),
             )
             activation, activation_sf, topk_weights = (
                 inputs.activation,
@@ -710,13 +763,69 @@ class MegaMoESm120Nvfp4Frontend:
     def _create_xnuma(self, spec, bundle, combine_output):
         from types import SimpleNamespace
 
+        workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
+        if self._use_xnuma_bridge(spec):
+            from moe_sm120_nvfp4_split.transport.xnuma_bridge import (
+                XnumaBridgeLayout,
+                XnumaBridgeTransport,
+            )
+
+            session = workspace._comm_session
+            fused = bool(
+                getattr(spec.kernel, "fused_single_kernel", False)
+                and bundle.k2 is None
+                and getattr(bundle, "fused_launch_ctas", None) is not None
+            )
+            stream_env = os.environ.get("MEGAMOE_XNUMA_BRIDGE_STREAM", "").strip()
+            stream_ret = False if fused else (stream_env == "1")
+            b_layout = XnumaBridgeLayout(
+                world=cfg.world_size,
+                n_cross=session.shadow.num_cross,
+                experts_per_rank=cfg.local_experts,
+                tokens_per_rank=bucket,
+                topk=cfg.num_topk,
+                hidden=cfg.hidden,
+                stream_return=stream_ret,
+            )
+            inputs = (
+                workspace.x[:bucket],
+                workspace.x_scale[:bucket],
+                workspace.topk_ids[:bucket],
+                workspace.topk_weights[:bucket],
+            )
+            k2_target = bundle.k1 if fused else bundle.k2
+            view = SimpleNamespace(
+                rank=cfg.rank,
+                _kernel_k2=k2_target,
+                jit_config=spec.jit,
+                kernel_config=spec.kernel,
+                my_activation=inputs[0],
+                my_activation_sf=inputs[1],
+                my_topk_idx=inputs[2],
+                my_topk_weights=inputs[3],
+                combine_output=combine_output,
+            )
+            transport = XnumaBridgeTransport(
+                view,
+                session,
+                b_layout,
+                reserved_base_offset=workspace._xnuma_bridge_offsets[bucket],
+                input_regions=inputs,
+                zero_reserved=False,
+            )
+            bundle.k1.token_comm.xnuma = transport.k1_config()
+            tile_fwd_cfg = transport.k2_tile_fwd_config()
+            for kernel in (k2_target, getattr(bundle, "k2_drain", None)):
+                if kernel is not None:
+                    kernel.xnuma_tile_fwd = tile_fwd_cfg
+                    kernel.xnuma_progress_addr = None
+            return transport
+
         from moe_sm120_nvfp4_split.transport.xnuma import XnumaTransport
         from moe_sm120_nvfp4_split.transport.xnuma_layout import (
             XnumaLayout,
             select_xnuma_tile_fwd,
         )
-
-        workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
         pack, chunks, ocomb = workspace._xnuma_modes[bucket]
         tile_fwd = select_xnuma_tile_fwd(
@@ -1025,6 +1134,9 @@ class MegaMoESm120Nvfp4Frontend:
 
         combine_bucket = combine_output[: self.compile_bucket]
         output_bucket = inputs.output[: self.compile_bucket]
+        xnuma_fused_k3_out_addr = 0
+        compiled_k3 = None
+        runtime_k3 = None
         if spec.kernel.rank_local_combine:
             if execution.rank_combine_ready is None:
                 raise RuntimeError("NVFP4 rank-local combine ready storage is missing")
@@ -1037,6 +1149,14 @@ class MegaMoESm120Nvfp4Frontend:
                 num_experts_per_rank=self.config.local_experts,
                 stream=root_cuda,
             )
+        elif (
+            execution.xnuma is not None
+            and getattr(execution.xnuma, "is_bridge", False)
+            and execution.xnuma.can_fuse_k3
+            and output_bucket.is_contiguous()
+            and output_bucket.dtype == torch.bfloat16
+        ):
+            xnuma_fused_k3_out_addr = int(output_bucket.data_ptr())
         elif execution.xnuma is not None and self._xnuma_owner_combine_on():
             # p2p_split forwarder-side owner combine: the scatter (stream-ordered
             # before K3) wrote the cross-NUMA owners' BF16 partials; K3 forms the
@@ -1080,7 +1200,7 @@ class MegaMoESm120Nvfp4Frontend:
         k2_executor = compiled_k2.to(None) if compiled_k2 is not None else None
         drain_executor = compiled_drain.to(None) if compiled_drain else None
         finalizer_executor = compiled_finalizer.to(None) if compiled_finalizer else None
-        k3_executor = compiled_k3.to(None)
+        k3_executor = compiled_k3.to(None) if compiled_k3 is not None else None
         all_kernels_ready = time.monotonic()
         # Preserve per-layer graph/weight bindings; only the device/SM partition
         # is shared by sequential calls on this pooled workspace.
@@ -1094,7 +1214,27 @@ class MegaMoESm120Nvfp4Frontend:
         )
         if network is not None:
             transport_kernels += (network._transport.compiled_dispatch_route_builder,)
-        early_forwarder = bool(execution.xnuma is not None and fused_single_kernel)
+        from moe_sm120_nvfp4_split.heuristic import FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+
+        _xnuma_fwd_ctas = (
+            int(execution.xnuma.layout.n_cross) * int(execution.xnuma.layout.fsplit)
+            if (
+                execution.xnuma is not None
+                and not getattr(execution.xnuma, "is_bridge", False)
+            )
+            else 0
+        )
+        early_forwarder = bool(
+            execution.xnuma is not None
+            and getattr(execution.xnuma, "compiled_forwarder", None) is not None
+            and (
+                (
+                    fused_single_kernel
+                    and _xnuma_fwd_ctas <= FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+                )
+                or getattr(execution.xnuma, "is_bridge", False)
+            )
+        )
         early_fwd_compiled = (
             execution.xnuma.compiled_forwarder if early_forwarder else None
         )
@@ -1110,6 +1250,7 @@ class MegaMoESm120Nvfp4Frontend:
             xnuma=execution.xnuma,
             early_forwarder=early_forwarder,
             xnuma_t0_pf=xnuma_t0_pf,
+            xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
             skip_green_binding=fused_single_kernel,
             green_resources=green_resources,
             root_stream=root_stream,
@@ -1166,11 +1307,19 @@ class MegaMoESm120Nvfp4Frontend:
                 else None
             ),
             # Used both for normal replay and insertion into an outer graph.
-            launch_k3=lambda: k3_executor(
-                **dict(
-                    runtime_k3,
-                    stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            launch_k3=(
+                (
+                    lambda: k3_executor(
+                        **dict(
+                            runtime_k3,
+                            stream=cuda.CUstream(
+                                torch.cuda.current_stream().cuda_stream
+                            ),
+                        )
+                    )
                 )
+                if k3_executor is not None
+                else None
             ),
             k1_sm_count=spec.kernel.k1_sms,
             k1_grid_clusters=k1_launch_clusters,
@@ -1418,6 +1567,9 @@ def allocate_workspace(
     capacity = sum(page(n) for n in sizes)
     shadow = region = None
     shadow_bytes = reserved_bytes = 0
+    bridge_p2p = False
+    bridge_probe = False
+    bridge_offsets: dict[int, int] = {}
     if split_buckets:
         from moe_sm120_nvfp4_split.transport.shadow import ShadowLayout
         from moe_sm120_nvfp4_split.transport.xnuma_layout import (
@@ -1468,7 +1620,56 @@ def allocate_workspace(
             tile_fwd=region_tile_fwd,
             direct_ret=region_direct_ret,
         )
-        reserved_bytes = region.reserved_bytes
+        bridge_mode = _xnuma_bridge_p2p_mode(True)
+        bridge_eligible = _is_single_node_symmetric_2numa(topology, shadow)
+        if bridge_mode == "force":
+            from moe_sm120_nvfp4_split.transport.xnuma_bridge import XnumaBridgeLayout
+
+            bridge_p2p = True
+            bridge_cursor = 0
+            for bucket in sorted(split_buckets):
+                spec, _ = planned._execution_plans[bucket]
+                if spec.kernel.rank_local_combine:
+                    continue
+                b_layout = XnumaBridgeLayout(
+                    world=config.world_size,
+                    n_cross=shadow.num_cross,
+                    experts_per_rank=config.local_experts,
+                    tokens_per_rank=bucket,
+                    topk=config.num_topk,
+                    hidden=config.hidden,
+                )
+                bridge_offsets[bucket] = bridge_cursor
+                bridge_cursor += page(b_layout.reserved_bytes)
+            reserved_bytes = bridge_cursor
+        else:
+            reserved_bytes = region.reserved_bytes
+            if bridge_mode == "auto" and bridge_eligible:
+                from moe_sm120_nvfp4_split.transport.xnuma_bridge import (
+                    XnumaBridgeLayout,
+                )
+
+                bridge_max_tokens = _xnuma_bridge_max_tokens()
+                bridge_cursor = page(reserved_bytes)
+                for bucket in sorted(split_buckets):
+                    spec, _ = planned._execution_plans[bucket]
+                    if (
+                        bucket <= bridge_max_tokens
+                        and not spec.kernel.rank_local_combine
+                    ):
+                        b_layout = XnumaBridgeLayout(
+                            world=config.world_size,
+                            n_cross=shadow.num_cross,
+                            experts_per_rank=config.local_experts,
+                            tokens_per_rank=bucket,
+                            topk=config.num_topk,
+                            hidden=config.hidden,
+                        )
+                        bridge_offsets[bucket] = bridge_cursor
+                        bridge_cursor += page(b_layout.reserved_bytes)
+                if bridge_offsets:
+                    reserved_bytes = bridge_cursor
+                    bridge_probe = True
         # Shadows cover the inputs and output, then each p2p_split bucket's
         # combine output and shared workspace, allocated first below.
         shadow_bytes = sum(page(n) for n in sizes[:n_prefix]) + sum(
@@ -1488,6 +1689,8 @@ def allocate_workspace(
             shadow=shadow,
             shadow_bytes=shadow_bytes,
             reserved_bytes=reserved_bytes,
+            bridge_p2p=bridge_p2p,
+            bridge_probe=bridge_probe,
         )
     )
     roots: list[torch.Tensor] = []
@@ -1577,6 +1780,7 @@ def allocate_workspace(
         ),
         _xnuma_fsplit=xnuma_fsplit if split_buckets else 2,
         _xnuma_modes=dict(split_modes) if split_buckets else {},
+        _xnuma_bridge_offsets=bridge_offsets,
         _cached_knobs=cached_knobs,
     )
     return workspace
