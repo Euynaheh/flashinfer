@@ -57,29 +57,15 @@ from moe_sm120_nvfp4_split.support.src.token_comm import CombineFormat, TokenInP
 # publish a K1 ready tile with the one GPU fence that precedes it and relaxed
 # stores / counter adds (fence + relaxed RMW is the release pattern; the last
 # producer's fence before the ready stores is its acquire pattern).
-_FENCED_PUBLISH = os.environ.get("MEGA_SPLIT_FENCED_PUBLISH", "1") == "1"
-_PUBLISH_SEM = "relaxed" if _FENCED_PUBLISH else "release"
-_PUBLISH_RMW_SEM = "relaxed" if _FENCED_PUBLISH else "acq_rel"
-# Diagnostics only: per-call pseudo-random delays (0..N us) in K1, CTA 0 before
-# the reset barrier (late producer) and every dispatch warp before its pull
-# (late consumer), to exercise cross-rank buffer reuse.
-_DIAG_JITTER_US = int(os.environ.get("MEGA_SPLIT_DIAG_JITTER_US", "0"))
-# Default on (MEGA_SPLIT_ELIDE_RESET_BARRIER=0 keeps the barrier): drop K1's
-# replay-entry (reset) peer barrier where the K2 finalizer's end-of-call
-# barrier already gives every guarantee it provides (``reset_barrier_elided``).
-_ELIDE_RESET_BARRIER = os.environ.get("MEGA_SPLIT_ELIDE_RESET_BARRIER", "1") == "1"
-_XNUMA_DEDICATED_XWAIT_CTA = os.environ.get("MEGAMOE_XNUMA_DEDICATED_XWAIT_CTA", "1") != "0"
-# Diagnostic (MEGA_SPLIT_K1_STATIC_ORDER=1): static K1 ready-queue positions
-# without the t=0 weight prefetch (see ``k1_static_order``).
-_K1_STATIC_ORDER_ENV = os.environ.get("MEGA_SPLIT_K1_STATIC_ORDER", "0") == "1"
-# mainloop_opt bit 64 publishes the K1 tiles of an expert's token tiles in
-# aligned groups of this many, the trailing partial group merged into the
-# previous one (sizes G..2G-1). Diagnostic override, not in the JIT cache key.
-K1_EXPERT_GROUP_TILES = int(os.environ.get("MEGA_SPLIT_K1_EXPERT_GROUP", "4"))
-# Diagnostic (MEGA_SPLIT_K1_EXPERT_NMAJOR=1): with mainloop_opt bit 64, order a
-# group's tiles token-tile major (all M tiles of its first token tile first)
-# instead of M-tile major. Not part of the JIT cache key.
-_K1_EXPERT_NMAJOR_ENV = os.environ.get("MEGA_SPLIT_K1_EXPERT_NMAJOR", "0") == "1"
+# Frozen SM120 NVFP4 split-MegaMoE defaults (proven winners).
+_FENCED_PUBLISH = True
+_PUBLISH_SEM = "relaxed"
+_DIAG_JITTER_US = 0
+_ELIDE_RESET_BARRIER = True
+_XNUMA_DEDICATED_XWAIT_CTA = True
+_K1_STATIC_ORDER_ENV = False
+K1_EXPERT_GROUP_TILES = 4
+_K1_EXPERT_NMAJOR_ENV = False
 
 
 @dataclass(frozen=True)
@@ -141,10 +127,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
         barrier (token-back rows, combine flags) are ordered after every
         owner's reset by that barrier. p2p_split/xnuma and gin keep their
         own protocols and the barrier."""
-        _allow_xnuma_elide = (
-            os.environ.get("MEGAMOE_XNUMA_ELIDE_RESET_BARRIER", "1") != "0"
-            and self.xnuma is not None
-        )
+        _allow_xnuma_elide = self.xnuma is not None
         return (
             _ELIDE_RESET_BARRIER
             and self.call_end_barrier
@@ -1691,7 +1674,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                             # (fenced publish: the fence_acq_rel_gpu above is
                             # this add's release, the one before the ready
                             # stores in _push_k1_ready_work_tiles its acquire).
-                            sem=_PUBLISH_RMW_SEM,
+                            sem="release",
                             scope="gpu",
                         )
                         if old_count + Int32(1) == valid_tokens_in_tile:

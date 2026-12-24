@@ -190,7 +190,6 @@ class WholeInvocationGraph:
             xnuma is not None
             and xnuma.fused_k3_enabled
             and getattr(xnuma, "_scatter_index", None) is not None
-            and pdl_toggle("MEGAMOE_PDL_SCATTER_K3", default=True)
         ):
             self._upgrade_scatter_k3_pdl(xnuma)
         self.reduction = remove_redundant_dependencies(self.graph)

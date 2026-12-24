@@ -176,3 +176,10 @@ dispatch, owner combine, owner_bf16 default.
 ### 2026-12-18 Sync — Standalone `ba6ad1a2` (Single-Session Auto Bridge P2P)
 - Synced `transport/xnuma_bridge.py` (dense `counts[E] + lists[E][T]` record layout, adapted for FlashInfer exact `input_regions` slice copy, disjoint per-bucket `reserved_base_offset`, and runtime `fused_k3_out_addr`), `transport/gin_bridge.py`, `kernel_fc2_combine.py`, `runtime/parallelism.py`, `runtime/whole_graph.py`, `runtime/green_context.py`, and `transport/xnuma.py`.
 - Wired single-session automatic Bridge P2P (`MEGAMOE_XNUMA_BRIDGE_P2P=auto|1|0`, `MEGAMOE_XNUMA_BRIDGE_MAX_TOKENS=4`) into `flashinfer/moe_ep/shims/sm120/nvfp4_split_cutedsl/{comm.py, runtime.py}` so `T <= 4` buckets use Bridge P2P and `T >= 8` buckets use GIN within the same `PeerMemorySession`.
+
+### 2026-12-24 Sync — Standalone `0f3c8a1b` (Weight-Scale Eviction & Cleanup, ABI `2814542201120`)
+- Synced standalone `hanyueh/sm120-nvfp4-split` through `0f3c8a1b` (`25ecc5dc` + `02051a45` + `0f3c8a1b`):
+  - `25ecc5dc` (ABI `2814542201120`): apply `cache_policy=weight_cache_policy` to decode weight-scale TMA loads (`max_tokens_per_rank <= 64`) across `kernel_fc12.py`, `kernel_fc2_combine.py`, and `kernel_fc2_combine_n16_dual.py`, and update `ep8_2numa` DSv4.1-Flash `T=16/32/64` `tuned_table.json` entries to `weight_eviction_policy=evict_first`.
+  - `02051a45`: deduplicate 3x `compact_token_rows` copies in `kernel_fc12.py` and `kernel_fc2_combine.py`, clean dead `use_2cta_instrs`/`use_tma_store` branches, and harden proven SM120 runtime defaults across `token_comm.py`, `kernel_k2_finalizer.py`, `runtime/fused_fill.py`, `runtime/green_context.py`, `runtime/whole_graph.py`, and `transport/xnuma.py`.
+  - `0f3c8a1b`: harden the 9 remaining ablation env vars in `transport/xnuma_bridge.py` (`9 -> 0`).
+- Preserved all FlashInfer NVFP4 adaptations, including `comm_backend="gin"` (`gin_hybrid` / `ibgda_k2_direct_staging` / `network_runtime.py` / `gin_gpu_ring.py`), shared-region `XnumaTransport`, multi-bucket `XnumaBridgeTransport`, and child-node CUDA Graph capture.

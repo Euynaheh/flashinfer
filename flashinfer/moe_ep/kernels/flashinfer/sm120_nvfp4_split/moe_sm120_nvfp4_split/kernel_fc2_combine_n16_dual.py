@@ -125,7 +125,6 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
         ext = Sm120SwapABNvfp4Fc12SchedExtension(sf_vec_size=self.sf_vec_size, fc1_done_counter_ptr=fc1_done_counter.iterator, fc2_spin_threshold=ext_fc2_spin_threshold, fc1_ready_counter_ptr=self.token_comm_hook_fc1_ready_counter_ptr(token_comm_args))
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        use_2cta_instrs = False
         bidx, bidy, bidz = cute.arch.block_idx()
         gdimx, gdimy, gdimz = cute.arch.grid_dim()
         cta_linear_id = bidx + gdimx * (bidy + gdimy * bidz)
@@ -395,7 +394,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                 cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
             a_full_mcast_mask = None
             sfa_full_mcast_mask = None
-            if cutlass.const_expr(self.is_a_mcast or use_2cta_instrs):
+            if cutlass.const_expr(self.is_a_mcast):
                 a_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2)
                 sfa_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2)
             a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
@@ -462,7 +461,10 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                     iket.range_push('tma_weight_fc2_issue')
                     cute.copy(tma_atom_fc2_weight, tAgA_slice[None, handle.count], tAsA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_a, mcast_mask=a_full_mcast_mask, cache_policy=weight_cache_policy)
                     if cutlass.const_expr(UseScaleTma):
-                        cute.copy(tma_atom_fc2_weight_sf, tAgSFA_slice[None, handle.count], tAsSFA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_sfa, mcast_mask=sfa_full_mcast_mask)
+                        if cutlass.const_expr(getattr(self, "max_tokens_per_rank", 0) <= 64):
+                            cute.copy(tma_atom_fc2_weight_sf, tAgSFA_slice[None, handle.count], tAsSFA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_sfa, mcast_mask=sfa_full_mcast_mask, cache_policy=weight_cache_policy)
+                        else:
+                            cute.copy(tma_atom_fc2_weight_sf, tAgSFA_slice[None, handle.count], tAsSFA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_sfa, mcast_mask=sfa_full_mcast_mask)
                     iket.range_pop()
                 iket.range_pop()
                 work_tile_info = sched_consumer.consume_work()
@@ -472,7 +474,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                 cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
             b_full_mcast_mask = None
             sfb_full_mcast_mask = None
-            if cutlass.const_expr(self.is_b_mcast or use_2cta_instrs):
+            if cutlass.const_expr(self.is_b_mcast):
                 b_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1)
                 sfb_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_sfb_vmnk, block_in_cluster_coord_sfb_vmnk, mcast_mode=1)
             b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
@@ -1018,10 +1020,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                         if cutlass.const_expr(self.ibgda_k2_direct_staging):
                             fc2_store_token0 = cutlass.Int32(
                                 token_comm_args.combine_sf[
-                                    cutlass.Int32(
-                                        self.ibgda_direct_stage_map_offset_i32
-                                    )
-                                    + pool_token0
+                                    cutlass.Int32(self.ibgda_direct_stage_map_offset_i32) + pool_token0
                                 ]
                             )
                         if cutlass.const_expr(self.fc2_packed_store):
@@ -1079,10 +1078,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                         if cutlass.const_expr(self.ibgda_k2_direct_staging):
                             fc2_store_token1 = cutlass.Int32(
                                 token_comm_args.combine_sf[
-                                    cutlass.Int32(
-                                        self.ibgda_direct_stage_map_offset_i32
-                                    )
-                                    + pool_token1
+                                    cutlass.Int32(self.ibgda_direct_stage_map_offset_i32) + pool_token1
                                 ]
                             )
                         if cutlass.const_expr(self.fc2_packed_store):

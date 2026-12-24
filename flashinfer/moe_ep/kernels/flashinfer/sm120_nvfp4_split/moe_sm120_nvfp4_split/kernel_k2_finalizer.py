@@ -61,12 +61,10 @@ class Sm120K2TailFinalizerKernel(Sm120Fc2CombineKernel):
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane_idx = cute.arch.lane_idx()
-        import os as _os
         if cutlass.const_expr(
             self.token_comm.xnuma is not None
             and not self.rank_local_combine
             and not self.token_comm.enable_token_back
-            and _os.environ.get("MEGAMOE_XNUMA_SINGLE_BARRIER_FINALIZER", "1") != "0"
         ):
             self.token_comm.kernel_tail_after_grid_drain_single(
                 token_comm_args,

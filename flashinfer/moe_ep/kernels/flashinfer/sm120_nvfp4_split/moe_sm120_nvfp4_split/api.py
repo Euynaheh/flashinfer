@@ -42,7 +42,7 @@ from .jit_config import Sm120JitConfig
 # the workspace layout and completion protocol are unchanged.
 # 281454211: p2p_split flagged records (XnumaLayout.rflags: record put without
 # commit, epoch-tagged 8 B words; chunked and span dispatch) + head phase stamps.
-KERNEL_CACHE_ABI = 2814542191120  # FlashInfer delivery of standalone 281454219  # P0 shared::cta + -DNDEBUG gin_device.bc, P1 compact ret_stride, opt-in MEGAMOE_XNUMA_DIRECT_RET
+KERNEL_CACHE_ABI = 2814542201120  # FlashInfer delivery of standalone 281454220 (weight-scale TMA evict_first for T<=64)
 
 
 @dataclass(frozen=True)

@@ -11,15 +11,13 @@ import torch
 # Diagnostics only (p2p_split): emulate model work between dispatch and compute
 # (MEGAMOE_XNUMA_OVERLAP_US with MODE overlap|serial), or inject per-rank
 # delays before the dispatch and the forwarder (MEGAMOE_XNUMA_JITTER_US).
-_OVERLAP_US = float(os.environ.get("MEGAMOE_XNUMA_OVERLAP_US", "0"))
-_OVERLAP_MODE = os.environ.get("MEGAMOE_XNUMA_OVERLAP_MODE", "overlap")
-JITTER_US = float(os.environ.get("MEGAMOE_XNUMA_JITTER_US", "0"))
+_OVERLAP_US = 0.0
+_OVERLAP_MODE = "overlap"
+JITTER_US = 0.0
 # Diagnostics only: per-launch CUDA-event phase times, printed at close().
 _PHASES = os.environ.get("MEGAMOE_LAUNCH_PHASES", "0") == "1"
 # p2p_split, opt-in (MEGA_SPLIT_LATE_FORWARDER_JOIN=1): join the cross-NUMA
-# forwarder after the K2 finalizer instead of before it. Measured neutral on
-# NVFP4 (EP8 DSv4.1/GLM5.3 T16-64 within +-0.3 %, EP16 within the run-to-run
-# spread), so the default keeps the original order.
+# forwarder after the K2 finalizer instead of before it.
 # FlashInfer runs the K2 finalizer after this graph (primary context), so the
 # late join has no position to move to; the opt-in is not ported.
 _LATE_FORWARDER_JOIN = False
@@ -627,22 +625,20 @@ class NativeGreenContextGraph:
             k2_stream.wait_event(capture_ready)
             launch_k1()
             forwarder_done = None
-            if xnuma is not None and early_forwarder:
-                # Early forwarder (p2p_split with K2 tail reclaim, see
-                # heuristic.select_xnuma_early_forwarder): forked at graph
-                # start; the caller lists it with K2's role, so it runs on
-                # K2's Green Context beside the K2 workers and returns each
-                # expert while K1 still runs.
-                forwarder_done = xnuma.launch_forwarder_from(capture_ready)
-            elif (
-                xnuma is not None
-                and getattr(xnuma, "compiled_forwarder", None) is not None
-            ):
-                # Forked once K1 retired: K1's SMs are free and K2 is fully
-                # resident, so the polling forwarder never blocks persistent
-                # residency. K1-stream completion includes it.
-                forwarder_done = xnuma.launch_forwarder_after(k1_stream)
-            serialize_k2 = os.environ.get("MEGA_DIAG_SERIALIZE_K2", "0") == "1"
+            if xnuma is not None and getattr(xnuma, "compiled_forwarder", None) is not None:
+                if early_forwarder:
+                    # Early forwarder (p2p_split with K2 tail reclaim, see
+                    # heuristic.select_xnuma_early_forwarder): forked at graph
+                    # start; the caller lists it with K2's role, so it runs on
+                    # K2's Green Context beside the K2 workers and returns each
+                    # expert while K1 still runs.
+                    forwarder_done = xnuma.launch_forwarder_from(capture_ready)
+                else:
+                    # Forked once K1 retired: K1's SMs are free and K2 is fully
+                    # resident, so the polling forwarder never blocks persistent
+                    # residency. K1-stream completion includes it.
+                    forwarder_done = xnuma.launch_forwarder_after(k1_stream)
+            serialize_k2 = False
             if serialize_k2 and launch_k2_drain is not None:
                 raise RuntimeError(
                     "MEGA_DIAG_SERIALIZE_K2 is incompatible with K2 tail "
@@ -785,7 +781,7 @@ class NativeGreenContextGraph:
                 pdl_api
                 and k1_comp is not None
                 and k2_drain_comp is not None
-                and pdl_toggle("MEGAMOE_PDL_K1_DRAIN", default=True)
+                and True
             )
             _xnuma_tokens = (
                 int(xnuma.layout.tokens_per_rank)
@@ -808,7 +804,7 @@ class NativeGreenContextGraph:
                 and k1_comp is not None
                 and _has_fwd
                 and not early_forwarder
-                and pdl_toggle("MEGAMOE_PDL_K1_FWD", default=_pdl_k1_fwd_default)
+                and _pdl_k1_fwd_default
             )
             any_pdl = pdl_k1_drain or pdl_k1_fwd
 
@@ -945,14 +941,6 @@ class NativeGreenContextGraph:
                         "k1->fwd",
                         upgraded_pairs,
                     )
-                if os.environ.get("MEGAMOE_PDL_VERBOSE", "0") == "1":
-                    import torch.distributed as _dist
-
-                    if (not _dist.is_initialized()) or _dist.get_rank() == 0:
-                        print(
-                            f"[PDL green_context] upgraded edges: {pdl_counts}",
-                            flush=True,
-                        )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
             (graph_exec,) = _check_cuda(

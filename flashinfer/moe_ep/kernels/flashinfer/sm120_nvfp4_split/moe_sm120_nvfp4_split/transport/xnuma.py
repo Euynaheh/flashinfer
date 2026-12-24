@@ -321,7 +321,7 @@ class XnumaTransport:
                 self.addr["frx"] + mine_on_peer * region.fstride if region.rflags else 0,
             ])
         self.table = torch.tensor([v for row in rows for v in row], dtype=torch.int64, device="cuda")
-        self._fuse_bump = os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1") != "0" and epoch is None
+        self._fuse_bump = epoch is None
         self.epoch = (
             torch.full((1,), 1 if self._fuse_bump else 0, dtype=torch.int64, device="cuda")
             if epoch is None
@@ -333,11 +333,10 @@ class XnumaTransport:
         self.forward_stream = torch.cuda.Stream()
         # Diagnostics only: per-stage %globaltimer marks of the sender CTAs.
         import os as _os
-        self.sender_trace = (torch.zeros((layout.n_cross * 8,), dtype=torch.int64, device="cuda")
-                             if _os.environ.get("MEGAMOE_XNUMA_SENDER_TRACE", "0") == "1" else None)
+        self.sender_trace = None
         # Scatter CTAs per cross source (MEGAMOE_XNUMA_SCATTER_Q, default 4) and its
         # diagnostics trace (start / commit seen / end per CTA, with the sender trace).
-        self.scatter_q = max(1, int(_os.environ.get("MEGAMOE_XNUMA_SCATTER_Q", "4")))
+        self.scatter_q = 4
         if (layout.rlc or layout.ocomb) and self.scatter_q > MAX_SCATTER_Q:
             raise RuntimeError(f"xnuma rlc / owner combine scatter scratch covers {MAX_SCATTER_Q} CTAs per source")
         self.scatter_trace = (torch.zeros((layout.n_cross * self.scatter_q * 4,), dtype=torch.int64, device="cuda")
@@ -349,13 +348,9 @@ class XnumaTransport:
         self.t0_pf_info = torch.zeros((2,), dtype=torch.int64, device="cuda")
         # Zero-copy scatter_index + scatter_k3 combine (Opt 2c): eliminates the
         # ret -> combine_output BF16 copy for large non-OC decode/prefill sizes.
-        _fuse_env = os.environ.get("MEGAMOE_XNUMA_FUSE_SCATTER_K3")
-        if _fuse_env is not None:
-            _fuse_req = _fuse_env != "0"
-        else:
-            _fuse_req = (not layout.ocomb) and (
-                layout.tokens_per_rank >= 128 or layout.world >= 16
-            )
+        _fuse_req = (not layout.ocomb) and (
+            layout.tokens_per_rank >= 128 or layout.world >= 16
+        )
         self._fuse_scatter_k3 = (
             bool(allow_fused_k3)
             and _fuse_req
@@ -412,7 +407,7 @@ class XnumaTransport:
             chunks=L.chunks, record_stride=self.region.record_stride,
             csig_addr=self.addr.get("csig", 0), map_off=L.record_bytes, aux_off=L.record_bytes + L.map_bytes,
             aux_row_bytes=L.aux_row_bytes,
-            chunk_wait_all=os.environ.get("MEGAMOE_XNUMA_CHUNK_WAIT_ALL", "0") == "1" and not L.rflags,
+            chunk_wait_all=False,
             rflags=L.rflags, frx_addr=self.addr.get("frx", 0), fstride=self.region.fstride if L.rflags else 0,
             aux_words=L.aux_row_bytes // 4,
             xwait_done_addr=int(self.xwait_done.data_ptr()),
@@ -440,12 +435,7 @@ class XnumaTransport:
         publishes ``k2tot``. Set ``MEGAMOE_K2_HEAD_PF_MB=0`` to disable."""
         import os as _os_hp
         L = self.layout
-        mb_env = _os_hp.environ.get("MEGAMOE_K2_HEAD_PF_MB")
-        if mb_env is not None:
-            mb = float(mb_env)
-            default_us = "12"
-            default_ctas = "16"
-        elif (
+        if (
             L.world == 8
             and L.chunks == 0
             and 1 <= L.tokens_per_rank <= 64
@@ -464,9 +454,9 @@ class XnumaTransport:
         if fc2_per <= 0:
             return None
         max_bytes = (int(mb * 1024 * 1024) // 128) * 128
-        budget_ns = int(float(_os_hp.environ.get("MEGAMOE_K2_HEAD_PF_US", default_us)) * 1000.0)
-        max_ctas = max(0, int(_os_hp.environ.get("MEGAMOE_K2_HEAD_PF_CTAS", default_ctas)))
-        poll = max(1, int(_os_hp.environ.get("MEGAMOE_K2_HEAD_PF_POLL", "8")))
+        budget_ns = int(float(default_us) * 1000.0)
+        max_ctas = max(0, int(default_ctas))
+        poll = 8
         return XnumaK2HeadPfConfig(
             epoch_addr=int(self.epoch.data_ptr()),
             k2meta_addr=int(self.addr["k2meta"]),
@@ -532,29 +522,21 @@ class XnumaTransport:
         A = dict(self.addr)
         TABLE = int(self.table.data_ptr())
         EPOCH = int(self.epoch.data_ptr())
-        import os as _os2
-        QUIET_EVERY = max(1, int(_os2.environ.get("MEGAMOE_XNUMA_QUIET_EVERY", "32")))
-        FUSED_COMMIT = _os2.environ.get("MEGAMOE_XNUMA_FUSED_COMMIT", "1") != "0"
+        QUIET_EVERY = 32
+        FUSED_COMMIT = True
         WARP_SPEC_SENDER = (
-            _os2.environ.get("MEGAMOE_XNUMA_WARP_SPEC_SENDER", "1") != "0"
-            and not L.pack
+            not L.pack
             and not L.rflags
             and L.chunks == 0
             and E <= 128
         )
         SMEM_RECORD = WARP_SPEC_SENDER
-        FWD_FUSED_COMMIT = _os2.environ.get("MEGAMOE_XNUMA_FWD_FUSED_COMMIT", "1") != "0"
-        FWD_SKIP_EMPTY = _os2.environ.get("MEGAMOE_XNUMA_FWD_SKIP_EMPTY", "1") != "0"
-        PDL_SCATTER_K3 = (
-            _os2.environ.get("MEGAMOE_PDL_SCATTER_K3", "auto").strip().lower()
-            not in ("0", "false", "off")
-        )
+        FWD_FUSED_COMMIT = True
+        FWD_SKIP_EMPTY = True
+        PDL_SCATTER_K3 = True
         FUSE_BUMP = bool(self._fuse_bump)
         SCATTER_DONE = int(self.scatter_done_cnt.data_ptr())
-        _t0_pf_env = _os2.environ.get("MEGAMOE_XNUMA_T0_PF_MB")
-        if _t0_pf_env is not None:
-            _t0_pf_mb = float(_t0_pf_env)
-        elif (L.chunks == 0 and 1 <= L.tokens_per_rank <= 64) or (
+        if (L.chunks == 0 and 1 <= L.tokens_per_rank <= 64) or (
             L.world >= 16 and 1 <= L.tokens_per_rank <= 64
         ):
             _l2_mb = float(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size) / (1024.0 * 1024.0)
@@ -568,10 +550,9 @@ class XnumaTransport:
         else:
             _t0_pf_mb = 0.0
         T0_PF_BYTES = (int(_t0_pf_mb * 1024 * 1024) // 128) * 128
-        T0_PF_CTAS = max(1, int(_os2.environ.get("MEGAMOE_XNUMA_T0_PF_CTAS", "48")))
+        T0_PF_CTAS = 48
         T0_PF_INFO = int(self.t0_pf_info.data_ptr())
-        _t0_pf_default = "active" if T <= 8 else ("active_fill" if L.world >= 16 else "linear")
-        _t0_pf_mode = _os2.environ.get("MEGAMOE_XNUMA_T0_PF_MODE", _t0_pf_default).strip().lower()
+        _t0_pf_mode = "active" if T <= 8 else ("active_fill" if L.world >= 16 else "linear")
         T0_PF_ACTIVE = bool(T0_PF_BYTES > 0 and E <= 64 and _t0_pf_mode != "linear")
         T0_PF_FILL = bool(_t0_pf_mode == "active_fill")
         ME_RANK = int(self.rank)
@@ -591,7 +572,7 @@ class XnumaTransport:
         TILE_RETQ = int(self.tile_retq.data_ptr()) if TILE_FWD else 0
         TILE_RETQ_CNT = int(self.tile_retq_cnt.data_ptr()) if TILE_FWD else 0
         TILE_FWD_B = min(
-            int(_os2.environ.get("MEGAMOE_XNUMA_TILE_FWD_BATCH", "4" if (L.world <= 8 and L.tokens_per_rank <= 16) else "8")),
+            4 if (L.world <= 8 and L.tokens_per_rank <= 16) else 8,
             L.scratch_bytes // 4 - 2,
         )
         TL = L.ocomb_tokens
@@ -659,8 +640,7 @@ class XnumaTransport:
         # (10 KB at H5120) per 128-thread CTA leaves both copies latency bound
         # at prefill sizes; decode calls keep one row (W4A8: four rows +0.9 %
         # at EP8 T64). MEGAMOE_XNUMA_COPY_ROWS (diagnostic) overrides.
-        RB_COPY = int(_os2.environ.get("MEGAMOE_XNUMA_COPY_ROWS", "0")) or (
-            COPY_ROWS_PREFILL if T >= COPY_ROWS_MIN_TOKENS else 1)
+        RB_COPY = COPY_ROWS_PREFILL if T >= COPY_ROWS_MIN_TOKENS else 1
         RB_COPY = max(1, RB_COPY) if UNROLL > 0 else 1
 
         def copy_rows(dsts, srcs, tid):
@@ -996,8 +976,8 @@ class XnumaTransport:
         FSTR = RG.fstride if RF else 0
         FWORDS = L.fwords if RF else 0
         # MEGAMOE_XNUMA_FLAG_REFRESH_LOG2 (diagnostic, tests the refresh path).
-        REFRESH_MASK = (1 << int(os.environ.get("MEGAMOE_XNUMA_FLAG_REFRESH_LOG2", str(FLAG_REFRESH_LOG2)))) - 1
-        DIAG_ARRIVAL = _ps.ENABLED and os.environ.get("MEGAMOE_XNUMA_DIAG_ARRIVAL", "0") == "1"
+        REFRESH_MASK = (1 << FLAG_REFRESH_LOG2) - 1
+        DIAG_ARRIVAL = False
         # build_record's flagged scratch (per-expert list offsets, R at CSMALL - 2).
         if RF and G == 0:
             FSC_BASE, FSC_STRIDE = A["fsx"], CSMALL * 4
@@ -1021,7 +1001,7 @@ class XnumaTransport:
         # waiting for the record put delay K1's launch (EP8 T128: sender end
         # 33 -> 45 us with W4A8's 30 us; without the wait the record still
         # lands before or with the first chunks).
-        RECORD_FIRST_NS = int(float(os.environ.get("MEGAMOE_XNUMA_RECORD_FIRST_US", "0")) * 1000)
+        RECORD_FIRST_NS = 0
 
         @cute.jit
         def chunk_of(t, owner):
