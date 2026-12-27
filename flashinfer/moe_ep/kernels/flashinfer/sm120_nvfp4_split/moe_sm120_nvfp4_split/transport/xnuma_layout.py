@@ -80,8 +80,8 @@ MAX_SCATTER_Q = 16  # scatter CTAs per cross source (MEGAMOE_XNUMA_SCATTER_Q) th
 
 
 def max_chunks(n_cross: int, experts_per_rank: int) -> int:
-    """Largest chunk count the K1 landed-chunk mask allows."""
-    return max(1, min(MAX_CHUNKS, experts_per_rank, 64 // max(1, n_cross)))
+    """Largest chunk count the K1 landed-chunk mask allows (128-bit mask)."""
+    return max(1, min(MAX_CHUNKS, experts_per_rank, 128 // max(1, n_cross)))
 
 
 def select_xnuma_tile_fwd(
@@ -148,6 +148,8 @@ class XnumaLayout:
     # Opt-in P1-b low-VRAM direct RDMA return: puts rows directly into remote combine_output,
     # eliminating both ret and stage buffers (ret_stride == 0).
     direct_ret: bool = False
+    # Compact record layout: counts[E] | offs[E] | packed_entries[<= fmax_routes].
+    compact_rec: bool = False
 
     def __post_init__(self):
         if self.fsplit not in (1, 2, 4):
@@ -165,8 +167,8 @@ class XnumaLayout:
                 raise ValueError("xnuma chunked dispatch replaces pack")
             if not 1 <= self.chunks <= min(self.experts_per_rank, MAX_CHUNKS):
                 raise ValueError(f"xnuma chunks must be in 1..min(experts_per_rank, {MAX_CHUNKS})")
-            if self.n_cross * self.chunks > 64:
-                raise ValueError("xnuma chunked dispatch tracks landed chunks in a 64-bit mask (n_cross * chunks <= 64)")
+            if self.n_cross * self.chunks > 128:
+                raise ValueError("xnuma chunked dispatch tracks landed chunks in a 128-bit mask (n_cross * chunks <= 128)")
             if self.tokens_per_rank >= 1 << 24:
                 raise ValueError("xnuma chunked map packs the row index in 24 bits")
         if self.rflags:
@@ -177,6 +179,8 @@ class XnumaLayout:
 
     @property
     def record_i32(self) -> int:
+        if self.compact_rec:
+            return 2 * self.experts_per_rank + self.fmax_routes
         return self.experts_per_rank * (1 + self.tokens_per_rank)
 
     @property

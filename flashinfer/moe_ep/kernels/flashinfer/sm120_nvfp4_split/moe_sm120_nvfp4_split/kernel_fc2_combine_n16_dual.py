@@ -682,6 +682,8 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
             k2_trace_mainloop_ns = cutlass.Int64(0)
             k2_trace_store_ns = cutlass.Int64(0)
             compute_tile_seq = cutlass.Int32(0)
+            xprog_expert = cutlass.Int32(-1)
+            xprog_tokens = cutlass.Int32(0)
             while work_tile_info.is_valid_tile:
                 # The scheduler warp acquired the K1-published descriptor.
                 # Transfer that release chain to every compute lane before it
@@ -1258,20 +1260,37 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                                     )
                                 ti = ti + cutlass.Int32(32)
                 elif cutlass.const_expr(getattr(self, "xnuma_progress_addr", None) is not None):
-                    cute.arch.sync_warp()
-                    if lane_idx == cutlass.Int32(0):
-                        cute.arch.atomic_add(
-                            cute.make_ptr(
-                                cutlass.Int32,
-                                cutlass.Int64(self.xnuma_progress_addr)
-                                + cutlass.Int64(work_tile_info.expert_idx) * cutlass.Int64(4),
-                                cute.AddressSpace.gmem,
-                                assumed_align=4,
-                            ),
-                            cutlass.Int32(work_tile_info.valid_tokens_in_tile),
-                            sem="release",
-                            scope="gpu",
+                    # p2p_split: coalesce per-expert progress across consecutive
+                    # tiles of the same expert, issuing one GPU fence + CTA
+                    # barrier + release atomic_add per expert transition (and on
+                    # loop exit).
+                    if xprog_expert == work_tile_info.expert_idx:
+                        xprog_tokens = xprog_tokens + cutlass.Int32(
+                            work_tile_info.valid_tokens_in_tile
                         )
+                    else:
+                        if xprog_expert >= cutlass.Int32(0):
+                            cute.arch.fence_acq_rel_gpu()
+                            cute.arch.barrier(
+                                barrier_id=self.epilog_sync_bar_id,
+                                number_of_threads=32 * len(self.compute_warp_id),
+                            )
+                            if compute_warp == cutlass.Int32(0):
+                                if lane_idx == cutlass.Int32(0):
+                                    cute.arch.atomic_add(
+                                        cute.make_ptr(
+                                            cutlass.Int32,
+                                            cutlass.Int64(self.xnuma_progress_addr)
+                                            + cutlass.Int64(xprog_expert) * cutlass.Int64(4),
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=4,
+                                        ),
+                                        cutlass.Int32(len(self.compute_warp_id)) * xprog_tokens,
+                                        sem="release",
+                                        scope="gpu",
+                                    )
+                        xprog_expert = work_tile_info.expert_idx
+                        xprog_tokens = cutlass.Int32(work_tile_info.valid_tokens_in_tile)
                 if cutlass.const_expr(self.token_back_by_dispatch):
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=32 * len(self.compute_warp_id))
@@ -1377,6 +1396,30 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 )
                             compute_tile_seq += cutlass.Int32(1)
                 work_tile_info = next_work_tile_info
+            if cutlass.const_expr(
+                getattr(self, "xnuma_tile_fwd", None) is None
+                and getattr(self, "xnuma_progress_addr", None) is not None
+            ):
+                if xprog_expert >= cutlass.Int32(0):
+                    cute.arch.fence_acq_rel_gpu()
+                    cute.arch.barrier(
+                        barrier_id=self.epilog_sync_bar_id,
+                        number_of_threads=32 * len(self.compute_warp_id),
+                    )
+                    if compute_warp == cutlass.Int32(0):
+                        if lane_idx == cutlass.Int32(0):
+                            cute.arch.atomic_add(
+                                cute.make_ptr(
+                                    cutlass.Int32,
+                                    cutlass.Int64(self.xnuma_progress_addr)
+                                    + cutlass.Int64(xprog_expert) * cutlass.Int64(4),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                cutlass.Int32(len(self.compute_warp_id)) * xprog_tokens,
+                                sem="release",
+                                scope="gpu",
+                            )
             if cutlass.const_expr(green_trace is not None):
                 if compute_warp == cutlass.Int32(0):
                     if lane_idx == cutlass.Int32(0):

@@ -209,7 +209,7 @@ class WholeInvocationGraph:
         if status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
             raise RuntimeError("compute child must be added inside the capture")
         xnuma = t._native_green_graph._xnuma
-        if xnuma is not None:
+        if xnuma is not None and not getattr(t._native_green_graph, "_overlap_sender", False):
             # Epoch bump + sender fork must precede the child in the capture.
             xnuma.before_compute(torch.cuda.current_stream(), t0_pf=getattr(t._native_green_graph, "_xnuma_t0_pf", None))
             status, _, graph, deps, _, n = _checked(cuda.cuStreamGetCaptureInfo(_raw()), "capture info")

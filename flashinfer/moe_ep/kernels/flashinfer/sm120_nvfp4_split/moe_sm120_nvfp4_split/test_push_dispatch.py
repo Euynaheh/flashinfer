@@ -190,7 +190,8 @@ class XnumaChunksTests(unittest.TestCase):
             self.assertEqual(select_xnuma_chunks(128, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
             self.assertEqual(select_xnuma_chunks(256, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
             self.assertEqual(select_xnuma_chunks(384, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
-            self.assertEqual(select_xnuma_chunks(385, 8, 4, 48, dsv, 110), 0)
+            self.assertEqual(select_xnuma_chunks(512, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
+            self.assertEqual(select_xnuma_chunks(1024, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
             self.assertEqual(select_xnuma_chunks(1025, 8, 4, 48, dsv, 110), 0)
 
     def test_prefill_keeps_the_span_dispatch(self):
@@ -203,14 +204,12 @@ class XnumaChunksTests(unittest.TestCase):
         from . import heuristic
         from .heuristic import XNUMA_CHUNKS_MAX_TOKENS, select_xnuma_chunks
 
-        self.assertEqual(XNUMA_CHUNKS_MAX_TOKENS, {8: 384})
+        self.assertEqual(XNUMA_CHUNKS_MAX_TOKENS, {})
         for model, sig in self.SIGS.items():
             e = sig[3] // 8
-            # even with every EP8 anchor gated on
             with patch.dict(heuristic.XNUMA_CHUNKS_ANCHORS, {(8, sig): (16, 64, 128, 512)}):
-                self.assertEqual(select_xnuma_chunks(384, 8, 4, e, sig, 110), 8, model)
-                for t in (385, 512, 768, 1024):
-                    self.assertEqual(select_xnuma_chunks(t, 8, 4, e, sig, 110), 0, (model, t))
+                for t in (384, 512, 768, 1024):
+                    self.assertEqual(select_xnuma_chunks(t, 8, 4, e, sig, 110), 8, (model, t))
 
     def test_overlay_default_and_override(self):
         from .heuristic import XNUMA_CHUNKS_G
@@ -219,8 +218,8 @@ class XnumaChunksTests(unittest.TestCase):
             return tuned_table.with_ep_layout(shape(tokens, ep=ep, same=ep - 1, model=model),
                                               num_hosts=max(1, ep // 8), p2p_domain_size=domain)
 
-        # EP8 dsv41: the T128/T512 anchors' decisions, bounded at 384 tokens per rank
-        for ep, model, tokens, on in ((8, "dsv41", 512, False), (8, "dsv41", 384, True),
+        # EP8 dsv41: the T128/T512 anchors' decisions (no 384 cap with CHUNK_PACE + BALANCED_CHUNKS)
+        for ep, model, tokens, on in ((8, "dsv41", 512, True), (8, "dsv41", 384, True),
                                       (8, "dsv41", 128, True), (8, "dsv41", 64, False),
                                       (8, "glm53", 128, False),
                                       (16, "dsv41", 128, False), (16, "glm53", 16, False)):

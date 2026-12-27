@@ -40,11 +40,11 @@ class XnumaChunkLayoutTests(unittest.TestCase):
 
     def test_chunk_limits(self):
         self.assertEqual(max_chunks(4, 48), 16)
-        self.assertEqual(max_chunks(12, 24), 5)
+        self.assertEqual(max_chunks(12, 24), 10)
         with self.assertRaises(ValueError):
             XnumaLayout(**dict(T32, chunks=4, pack=True))
         with self.assertRaises(ValueError):
-            XnumaLayout(**dict(T32, n_cross=12, world=16, chunks=8))
+            XnumaLayout(**dict(T32, n_cross=12, world=16, chunks=11))
 
     def test_rlc_regions_appended(self):
         for chunks in (0, 8):

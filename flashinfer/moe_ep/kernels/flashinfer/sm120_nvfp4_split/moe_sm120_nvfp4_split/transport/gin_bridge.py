@@ -328,7 +328,7 @@ def put_fused(obj,dst,src,signal_dst,signal_src,peer):
  cute.arch.barrier(barrier_id=0,number_of_threads=128)
 
 
-from ..sm120_ptx_helpers import spin_wait_i32_ge_cv_raw, ldg_b32_cv_raw
+from ..sm120_ptx_helpers import spin_wait_i32_ge_cv_raw, ldg_b32_cv_raw, ld_relaxed_sys_b64_raw
 from ..moe_utils import spin_wait
 wait_signal_ffi=cute.ffi(name='megamoe_gin_wait_signal',params_types=[Int64,Int64,Int64,Int32])
 read_signal_ffi=cute.ffi(name='megamoe_gin_read_signal',params_types=[Int64,Int64],return_type=Int64)
@@ -358,4 +358,14 @@ def read_commit_chunk(obj,peer,addr):
    value=Int32(whole>>Int64(32))
   else:value=ldg_b32_cv_raw(Int64(addr)+Int64(4))
  else:value=ldg_b32_cv_raw(Int64(addr)+Int64(4))
+ return value
+
+@cute.jit
+def read_signal64(obj,peer,addr):
+ value=Int64(0)
+ if cutlass.const_expr(obj.gin_enabled):
+  if (Int32(obj.hybrid_force_ibgda_mask)&(Int32(1)<<peer))!=Int32(0):
+   value=read_signal_ffi(Int64(obj.gin_state_ptr),Int64(addr))
+  else:value=ld_relaxed_sys_b64_raw(Int64(addr))
+ else:value=ld_relaxed_sys_b64_raw(Int64(addr))
  return value

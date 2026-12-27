@@ -293,8 +293,8 @@ def test_uniform_xnuma_modes_fit_one_control_region():
     # Chunked and span buckets share a region; owner combine composes with both.
     modes = {16: (False, 0, False), 128: (False, 0, True), 384: (False, 8, False)}
     assert uniform(modes, 4, 48) == modes
-    # The chunk count is clamped to the landed-chunk mask (64 // n_cross).
-    assert uniform({384: (False, 16, False)}, 12, 24)[384] == (False, 5, False)
+    # The chunk count is clamped to the 128-bit landed-chunk mask (128 // n_cross).
+    assert uniform({384: (False, 16, False)}, 12, 24)[384] == (False, 10, False)
     # Packed and chunked dispatch cannot share a region: chunks are dropped.
     mixed = uniform({64: (True, 0, False), 384: (False, 8, True)}, 4, 48)
     assert mixed == {64: (True, 0, False), 384: (False, 0, True)}
@@ -358,14 +358,24 @@ def test_ep8_p2p_split_fused_single_kernel_plan(monkeypatch):
     topo.force_ibgda_peer_mask = 0xF0
     frontend.workspace._topology = topo
     frontend.workspace._execution_plans = {}
-    frontend.workspace._bucket_backends = {16: "p2p_split", 32: "p2p_split"}
+    frontend.workspace._bucket_backends = {
+        16: "p2p_split",
+        32: "p2p_split",
+        128: "p2p_split",
+    }
     spec16, bundle16 = frontend._ensure_plan(16)
     assert spec16.kernel.fused_single_kernel is True
     assert bundle16.k2 is None
     assert bundle16.fused_launch_ctas == 106
     assert runtime._p2p_split_plan_supported(spec16, bundle16) is True
 
+    # B3 fused single-kernel extends to T=32 (fused_tile_n=32); T=128 stays split.
     spec32, bundle32 = frontend._ensure_plan(32)
-    assert spec32.kernel.fused_single_kernel is False
-    assert bundle32.k2 is not None
+    assert spec32.kernel.fused_single_kernel is True
+    assert bundle32.k2 is None
     assert runtime._p2p_split_plan_supported(spec32, bundle32) is True
+
+    spec128, bundle128 = frontend._ensure_plan(128)
+    assert spec128.kernel.fused_single_kernel is False
+    assert bundle128.k2 is not None
+    assert runtime._p2p_split_plan_supported(spec128, bundle128) is True

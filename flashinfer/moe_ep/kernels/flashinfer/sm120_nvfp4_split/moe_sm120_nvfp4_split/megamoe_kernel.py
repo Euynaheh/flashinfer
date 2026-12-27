@@ -470,6 +470,17 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             self.sched_warp_id = 10
             self.epi_reg_cnt = 216
             self.task_reg_cnt = 72
+        if (
+            split_role == "k2"
+            and compact_k2
+            and not self.k2_n16_dual_group
+            and mma_tiler_mnk[0] == 128
+            and mma_tiler_mnk[1] in (64, 128)
+        ):
+            # M128 12-warp K2: 8 compute warps (2 warpgroups) + 4 task warps
+            # (1 warpgroup) = 384 threads; 256*216 + 128*72 = 64,512 <= 65,536 regs.
+            self.epi_reg_cnt = 216
+            self.task_reg_cnt = 72
         default_natural_regs = (
             split_role == "k2"
             and compact_k2
@@ -579,7 +590,7 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         self.k2_staged_store = (
             split_role == "k2"
             and (self.mainloop_opt & 32) != 0
-            and mma_tiler_mnk[0] == 64
+            and mma_tiler_mnk[0] in (64, 128)
             and mma_tiler_mnk[1] in (16, 32, 64, 128)
             and not self.ibgda_k2_direct_staging
             and fc2_output_dtype is cutlass.BFloat16

@@ -821,6 +821,7 @@ class MegaMoESm120Nvfp4Frontend:
                     kernel.xnuma_progress_addr = None
             return transport
 
+        from moe_sm120_nvfp4_split.heuristic import select_xnuma_compact_rec
         from moe_sm120_nvfp4_split.transport.xnuma import XnumaTransport
         from moe_sm120_nvfp4_split.transport.xnuma_layout import (
             XnumaLayout,
@@ -830,6 +831,13 @@ class MegaMoESm120Nvfp4Frontend:
         pack, chunks, ocomb = workspace._xnuma_modes[bucket]
         tile_fwd = select_xnuma_tile_fwd(
             cfg.world_size, bucket, rlc=False, ocomb=ocomb
+        )
+        compact_rec = select_xnuma_compact_rec(
+            bucket,
+            cfg.world_size,
+            chunks=chunks,
+            rflags=False,
+            owner_combine=ocomb,
         )
         fused = bool(
             getattr(spec.kernel, "fused_single_kernel", False)
@@ -850,6 +858,7 @@ class MegaMoESm120Nvfp4Frontend:
             ocomb=ocomb,
             tile_fwd=tile_fwd,
             direct_ret=region.direct_ret,
+            compact_rec=compact_rec,
         )
         inputs = (
             workspace.x[:bucket],
@@ -1238,6 +1247,48 @@ class MegaMoESm120Nvfp4Frontend:
         early_fwd_compiled = (
             execution.xnuma.compiled_forwarder if early_forwarder else None
         )
+        _xnuma_is_bridge = bool(
+            execution.xnuma is not None
+            and getattr(execution.xnuma, "is_bridge", False)
+        )
+        overlap_sender_default = not (
+            execution.xnuma is not None
+            and not _xnuma_is_bridge
+            and int(execution.xnuma.layout.n_cross) >= 8
+            and self.compile_bucket < 512
+        )
+        overlap_sender_env = os.environ.get("MEGAMOE_XNUMA_OVERLAP_SENDER", "").strip()
+        overlap_sender = bool(
+            execution.xnuma is not None
+            and not _xnuma_is_bridge
+            and execution.xnuma.layout.chunks > 0
+            and not fused_single_kernel
+            and (
+                overlap_sender_default
+                if not overlap_sender_env
+                else overlap_sender_env != "0"
+            )
+        )
+        overlap_sender_kernel = (
+            execution.xnuma.compiled_sender
+            if overlap_sender and execution.xnuma is not None
+            else None
+        )
+        has_split_sender = bool(
+            overlap_sender
+            and execution.xnuma is not None
+            and getattr(execution.xnuma, "has_split_sender", False)
+        )
+        overlap_sender_stage_kernel = (
+            execution.xnuma.compiled_sender_stage
+            if has_split_sender and execution.xnuma is not None
+            else None
+        )
+        overlap_sender_pace_kernel = (
+            execution.xnuma.compiled_sender_pace
+            if has_split_sender and execution.xnuma is not None
+            else None
+        )
         xnuma_t0_pf = (
             (
                 int(inputs.fc1_weight.data_ptr()),
@@ -1249,6 +1300,7 @@ class MegaMoESm120Nvfp4Frontend:
         graph = NativeGreenContextGraph.capture(
             xnuma=execution.xnuma,
             early_forwarder=early_forwarder,
+            overlap_sender=overlap_sender,
             xnuma_t0_pf=xnuma_t0_pf,
             xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
             skip_green_binding=fused_single_kernel,
@@ -1271,12 +1323,21 @@ class MegaMoESm120Nvfp4Frontend:
                     compiled_finalizer,
                     compiled_k3,
                     early_fwd_compiled,
+                    overlap_sender_kernel,
+                    overlap_sender_stage_kernel,
+                    overlap_sender_pace_kernel,
                 )
                 if k is not None
             ),
             compiled_role_owners={
                 0: (compiled_k1, compiled_drain),
-                1: (compiled_k2, early_fwd_compiled),
+                1: (
+                    compiled_k2,
+                    early_fwd_compiled,
+                    overlap_sender_kernel,
+                    overlap_sender_stage_kernel,
+                    overlap_sender_pace_kernel,
+                ),
                 **transport_roles,
             },
             launch_reset=network.begin if network is not None else None,

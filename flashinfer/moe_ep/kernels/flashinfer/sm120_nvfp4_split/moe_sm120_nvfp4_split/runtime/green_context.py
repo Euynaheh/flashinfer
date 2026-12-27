@@ -489,6 +489,7 @@ class NativeGreenContextGraph:
     _xnuma: Optional[Any] = None
     _xnuma_t0_pf: Optional[tuple[int, int]] = None
     _xnuma_fused_k3_out_addr: int = 0
+    _overlap_sender: bool = False
     _compute_ready: Optional[torch.cuda.Event] = None
     _jitter_rng: Optional[Any] = None
     _phase_events: Optional[list] = None
@@ -591,6 +592,8 @@ class NativeGreenContextGraph:
         xnuma_t0_pf: Optional[tuple[int, int]] = None,
         xnuma_fused_k3_out_addr: int = 0,
         skip_green_binding: bool = False,
+        overlap_sender: bool = False,
+        pack_fwd_sm: bool = False,
     ) -> "NativeGreenContextGraph":
         """Rebind K1/K2 to Green Contexts; join K3 on the root stream."""
         from cuda.bindings import driver as cuda
@@ -613,42 +616,83 @@ class NativeGreenContextGraph:
             ),
             "cudaStreamBeginCapture",
         )
+        pdl_sender_k1 = bool(
+            skip_green_binding
+            and launch_k2 is None
+            and xnuma is not None
+            and getattr(xnuma, "compiled_sender", None) is not None
+            and xnuma.layout.chunks > 0
+            and has_pdl_graph_api()
+            and pdl_toggle("MEGAMOE_PDL_SENDER_K1", default=True)
+        )
+        overlap_sender_active = bool(
+            overlap_sender
+            and not pdl_sender_k1
+            and xnuma is not None
+            and getattr(xnuma, "compiled_sender", None) is not None
+            and not skip_green_binding
+        )
         try:
+            if pdl_sender_k1 or overlap_sender_active:
+                xnuma.launch_bump(root_stream)
             if launch_reset is not None:
                 # Queue reset and publication belong to one replay DAG. This
                 # prevents replay N+1 from clearing state while replay N's
                 # Green-Context consumers are still retiring.
                 with torch.cuda.stream(root_stream):
                     launch_reset()
+            if pdl_sender_k1:
+                xnuma.launch_sender(root_stream, t0_pf=xnuma_t0_pf)
             capture_ready.record(root_stream)
             k1_stream.wait_event(capture_ready)
             k2_stream.wait_event(capture_ready)
             launch_k1()
-            forwarder_done = None
-            if xnuma is not None and getattr(xnuma, "compiled_forwarder", None) is not None:
-                if early_forwarder:
-                    # Early forwarder (p2p_split with K2 tail reclaim, see
-                    # heuristic.select_xnuma_early_forwarder): forked at graph
-                    # start; the caller lists it with K2's role, so it runs on
-                    # K2's Green Context beside the K2 workers and returns each
-                    # expert while K1 still runs.
-                    forwarder_done = xnuma.launch_forwarder_from(capture_ready)
+            sender_done = None
+            split_sender_active = bool(
+                overlap_sender_active
+                and pack_fwd_sm
+                and early_forwarder
+                and getattr(xnuma, "has_split_sender", False)
+            )
+            if overlap_sender_active:
+                if split_sender_active:
+                    # Stage records + chunks on k2_stream (~50-80 us), then launch K2
+                    # immediately while 1-CTA sender_pace -> forwarder runs on
+                    # forward_stream on the reserved forwarder SMs.
+                    xnuma.launch_sender_stage(k2_stream, t0_pf=xnuma_t0_pf)
                 else:
-                    # Forked once K1 retired: K1's SMs are free and K2 is fully
-                    # resident, so the polling forwarder never blocks persistent
-                    # residency. K1-stream completion includes it.
-                    forwarder_done = xnuma.launch_forwarder_after(k1_stream)
+                    # Overlap chunked cross-domain sender on K2's stream concurrently
+                    # with K1 (isolated GC1); K2 waits for K1's first tile anyway.
+                    xnuma.launch_sender(k2_stream, t0_pf=xnuma_t0_pf)
+                    if early_forwarder:
+                        sender_done = torch.cuda.Event()
+                        sender_done.record(k2_stream)
+            forwarder_done = None
             serialize_k2 = False
-            if serialize_k2 and launch_k2_drain is not None:
-                raise RuntimeError(
-                    "MEGA_DIAG_SERIALIZE_K2 is incompatible with K2 tail "
-                    "reclaim because the drain shares the K2 work queue."
-                )
-            if serialize_k2:
-                k1_done.record(k1_stream)
-                k2_stream.wait_event(k1_done)
-            if launch_k2 is not None:
-                launch_k2()
+            if pack_fwd_sm and xnuma is not None and early_forwarder and getattr(xnuma, "compiled_forwarder", None) is not None:
+                # Launch K2 FIRST (with k2_sms - reserve_fwd_sms CTAs) so K2 claims
+                # its SMs, then forwarder CTAs (and 1-CTA sender_pace) co-reside
+                # on the reserved SMs without starving behind persistent K2.
+                if launch_k2 is not None:
+                    launch_k2()
+                if split_sender_active:
+                    forwarder_done = xnuma.launch_sender_pace_and_forwarder_from(
+                        capture_ready
+                    )
+                else:
+                    forwarder_done = xnuma.launch_forwarder_from(
+                        sender_done if sender_done is not None else capture_ready
+                    )
+            else:
+                if xnuma is not None and getattr(xnuma, "compiled_forwarder", None) is not None:
+                    if early_forwarder:
+                        forwarder_done = xnuma.launch_forwarder_from(
+                            sender_done if sender_done is not None else capture_ready
+                        )
+                    else:
+                        forwarder_done = xnuma.launch_forwarder_after(k1_stream)
+                if launch_k2 is not None:
+                    launch_k2()
             if launch_k2_drain is not None:
                 # The drain runs on the K1 stream, so it starts only after K1
                 # releases that Green partition and then joins the main K2
@@ -806,7 +850,7 @@ class NativeGreenContextGraph:
                 and not early_forwarder
                 and _pdl_k1_fwd_default
             )
-            any_pdl = pdl_k1_drain or pdl_k1_fwd
+            any_pdl = pdl_k1_drain or pdl_k1_fwd or pdl_sender_k1
 
             nodes = ()
             num_nodes = 0
@@ -941,6 +985,28 @@ class NativeGreenContextGraph:
                         "k1->fwd",
                         upgraded_pairs,
                     )
+                if pdl_sender_k1:
+                    sender_funcs = set(cls._library_kernels((xnuma.compiled_sender,)).keys())
+                    pdl_counts["sender->k1"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        sender_funcs,
+                        k1_funcs,
+                        "sender->k1",
+                        upgraded_pairs,
+                    )
+                    if getattr(xnuma, "_forwarder", None) is not None:
+                        fwd_funcs = set(cls._library_kernels((xnuma._forwarder,)).keys())
+                        pdl_counts["sender->fwd"] = upgrade_graph_edges_to_pdl(
+                            graph,
+                            nodes,
+                            orig_node_funcs,
+                            sender_funcs,
+                            fwd_funcs,
+                            "sender->fwd",
+                            upgraded_pairs,
+                        )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
             (graph_exec,) = _check_cuda(
@@ -970,6 +1036,7 @@ class NativeGreenContextGraph:
             _xnuma=xnuma,
             _xnuma_t0_pf=xnuma_t0_pf,
             _xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
+            _overlap_sender=bool(pdl_sender_k1 or overlap_sender_active),
         )
 
     def _launch_post_graph(self) -> None:
@@ -1000,7 +1067,7 @@ class NativeGreenContextGraph:
         from cuda.bindings import driver as cuda
 
         caller_cuda = cuda.CUstream(caller_stream.cuda_stream)
-        if self._xnuma is not None:
+        if self._xnuma is not None and not self._overlap_sender:
             # Epoch bump + sender precede the child graph in capture order;
             # the capture info below then includes them as dependencies.
             self._xnuma.before_compute(caller_stream, t0_pf=self._xnuma_t0_pf)
@@ -1054,7 +1121,7 @@ class NativeGreenContextGraph:
         self.root_stream.wait_event(self._launch_ready)
         if _PHASES:
             self._phase_mark(start=True)
-        if self._xnuma is not None:
+        if self._xnuma is not None and not self._overlap_sender:
             # Epoch bump + sender in stream order before the compute graph.
             self._xnuma.before_compute(self.root_stream, t0_pf=self._xnuma_t0_pf)
         if _PHASES:

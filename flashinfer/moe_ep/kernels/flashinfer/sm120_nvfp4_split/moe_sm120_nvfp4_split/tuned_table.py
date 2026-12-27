@@ -268,7 +268,7 @@ def overrides_for(knobs: dict) -> dict:
     if knobs.get("k1_n") is not None:
         out["k1_tile"] = (64, int(knobs["k1_n"]), 128)
     if knobs.get("k2_n") is not None:
-        out["k2_tile"] = (64, int(knobs["k2_n"]), 128)
+        out["k2_tile"] = (int(knobs.get("k2_m", 64)), int(knobs["k2_n"]), 128)
     for key in ("k1_ctas_per_sm", "k2_launch_factor", "weight_prefetch_ahead", "xnuma_fsplit", "k1_stages", "k2_stages", "k2_warps",
                 "dispatch_warps"):
         if knobs.get(key) is not None:

@@ -42,7 +42,7 @@ from .jit_config import Sm120JitConfig
 # the workspace layout and completion protocol are unchanged.
 # 281454211: p2p_split flagged records (XnumaLayout.rflags: record put without
 # commit, epoch-tagged 8 B words; chunked and span dispatch) + head phase stamps.
-KERNEL_CACHE_ABI = 2814542201120  # FlashInfer delivery of standalone 281454220 (weight-scale TMA evict_first for T<=64)
+KERNEL_CACHE_ABI = 2814542291120  # FlashInfer delivery of standalone 281454229 (+ STREAM_RET, 128-bit chunk mask, sender->B3 PDL, 2D unpack, CHUNK_PACE, SPLIT_SENDER_PACE, M=128 12-warp K2)
 
 
 @dataclass(frozen=True)
@@ -178,7 +178,17 @@ class MegaMoECompileSpec:
                     and self.jit.num_ab_stages_override in (None, 3)
                     and self.build.k1_active_clusters in (None, 80)
                     and self.build.k2_active_clusters in (None, 30))
-            if not ep4_k1_only and not ep4_k2_m128 and not (1 <= p.tokens_per_rank <= 32768 and p.expert_parallel_size == 8
+            k2_m128_prefill = (
+                1 <= p.tokens_per_rank <= 32768
+                and p.hidden % 128 == 0
+                and k.k1_tile[0] == 64
+                and k.k2_tile in ((128, 64, 128), (128, 128, 128))
+                and k.k2_warps == 12
+                and not k.k2_compact_tokens
+                and k.k2_launch_factor == 1
+                and k.k2_min_blocks_per_sm == 1
+            )
+            if not ep4_k1_only and not ep4_k2_m128 and not k2_m128_prefill and not (1 <= p.tokens_per_rank <= 32768 and p.expert_parallel_size == 8
                     and p.hidden % 128 == 0 and p.intermediate % 128 == 0
                     and k.k1_tile == k.k2_tile == (128, 32, 128)
                     and k.k2_warps == 12 and k.dispatch_warps == 4
@@ -412,8 +422,9 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         from .heuristic import FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
         from .megamoe_kernel import Sm120MegaMoENvfp4SwapABKernel
 
-        fused_tile_n = 16
-        fused_stages = int(_os.environ.get("MEGAMOE_FUSED_STAGES", "8"))
+        fused_tile_n = int(config.fused_tile_n)
+        _default_fused_stages = "8" if fused_tile_n <= 16 else ("6" if fused_tile_n == 32 else "4")
+        fused_stages = int(_os.environ.get("MEGAMOE_FUSED_STAGES", _default_fused_stages))
         fused_ctas_per_sm = int(_os.environ.get("MEGAMOE_FUSED_CTAS_PER_SM", "1"))
         fused_dw = int(_os.environ.get("MEGAMOE_FUSED_DW", "4"))
         total_sms = config.k1_sms + config.tx_sms + config.rx_sms + config.k2_sms

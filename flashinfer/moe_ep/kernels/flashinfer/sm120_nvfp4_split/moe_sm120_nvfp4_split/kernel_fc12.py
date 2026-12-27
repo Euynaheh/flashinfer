@@ -341,8 +341,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         if m not in (64, 128):
             raise ValueError(f"SM120 NVFP4 swap-AB requires mma_tiler M=64 or 128; got {m}.")
 
-        if m == 128 and ((n, k) not in ((16, 128), (32, 128)) or (cm, cn) != (1, 1)):
-            raise ValueError("experimental M128 requires N32 K128 cluster1")
+        if m == 128 and ((n, k) not in ((16, 128), (32, 128), (64, 128), (128, 128)) or (cm, cn) != (1, 1)):
+            raise ValueError("experimental M128 requires N in (16,32,64,128) K128 cluster1")
         if n not in (16, 32, 64, 128):
             raise ValueError(
                 "SM120 NVFP4 swap-AB supports N in (16,32,64,128); "
@@ -535,8 +535,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         if self.scheduler_phase_mode == "fc2":
             c_bytes_total = 0
             if self.k2_staged_store:
-                # BF16 output staging tile, rows padded to 144 bytes.
-                c_bytes_total = self.mma_tiler[1] * 72 * 2
+                # BF16 output staging tile, rows padded by 8 BF16 (+16B) for bank-conflict-free 16B loads.
+                c_bytes_total = self.mma_tiler[1] * (self.mma_tiler[0] + 8) * 2
         else:
             downproj_per_cta = self.mma_tiler[0] // 2
             c_bytes_total = (
@@ -3521,6 +3521,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             k2_trace_tma_b_timed_calls = cutlass.Int64(0)
             k2_trace_mainloop_ns = cutlass.Int64(0)
             k2_trace_store_ns = cutlass.Int64(0)
+            xprog_expert = cutlass.Int32(-1)
+            xprog_tokens = cutlass.Int32(0)
 
             while work_tile_info.is_valid_tile:
                 if cutlass.const_expr(_ps.ENABLED and self.scheduler_phase_mode == "fc1"):
@@ -3850,9 +3852,10 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                 # Experimental: retain a proxy fence in every reader lane.
                                 # Each warp rendezvous precedes its elected empty arrival;
                                 # producer reuse still waits for all four warp arrivals.
-                                if cutlass.const_expr(self.scheduler_phase_mode == "fc1"):
-                                    cute.arch.fence_proxy("async.shared", space="cta")
-                                    cute.arch.sync_warp()
+                                # Unconditional generic->async shared proxy fence across all phases
+                                # (fc1/fc2/fused) before releasing TMA stages (prevents B3 tile_n=32 race).
+                                cute.arch.fence_proxy("async.shared", space="cta")
+                                cute.arch.sync_warp()
                                 handle_a.release()
                                 handle_b.release()
 
@@ -5038,9 +5041,9 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                         # Experimental: retain a proxy fence in every reader lane.
                         # Each warp rendezvous precedes its elected empty arrival;
                         # producer reuse still waits for all four warp arrivals.
-                        if cutlass.const_expr(self.scheduler_phase_mode != "fc2"):
-                            cute.arch.fence_proxy("async.shared", space="cta")
-                            cute.arch.sync_warp()
+                        # Unconditional generic->async shared proxy fence across all phases.
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                         handle_a.release()
                         handle_b.release()
 
@@ -6173,24 +6176,34 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                             )
                                         ti = ti + cutlass.Int32(32)
                         elif cutlass.const_expr(getattr(self, "xnuma_progress_addr", None) is not None):
-                            cute.arch.barrier(
-                                barrier_id=self.epilog_sync_bar_id,
-                                number_of_threads=32 * len(self.compute_warp_id),
-                            )
-                            if compute_warp == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
-                                cute.arch.atomic_add(
-                                    cute.make_ptr(
-                                        cutlass.Int32,
-                                        cutlass.Int64(self.xnuma_progress_addr)
-                                        + cutlass.Int64(work_tile_info.expert_idx)
-                                        * cutlass.Int64(4),
-                                        cute.AddressSpace.gmem,
-                                        assumed_align=4,
-                                    ),
-                                    cutlass.Int32(1),
-                                    sem="release",
-                                    scope="gpu",
+                            if xprog_expert == work_tile_info.expert_idx:
+                                xprog_tokens = xprog_tokens + cutlass.Int32(
+                                    work_tile_info.valid_tokens_in_tile
                                 )
+                            else:
+                                if xprog_expert >= cutlass.Int32(0):
+                                    cute.arch.fence_acq_rel_gpu()
+                                    cute.arch.barrier(
+                                        barrier_id=self.epilog_sync_bar_id,
+                                        number_of_threads=32 * len(self.compute_warp_id),
+                                    )
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            cute.arch.atomic_add(
+                                                cute.make_ptr(
+                                                    cutlass.Int32,
+                                                    cutlass.Int64(self.xnuma_progress_addr)
+                                                    + cutlass.Int64(xprog_expert)
+                                                    * cutlass.Int64(4),
+                                                    cute.AddressSpace.gmem,
+                                                    assumed_align=4,
+                                                ),
+                                                cutlass.Int32(len(self.compute_warp_id)) * xprog_tokens,
+                                                sem="release",
+                                                scope="gpu",
+                                            )
+                                xprog_expert = work_tile_info.expert_idx
+                                xprog_tokens = cutlass.Int32(work_tile_info.valid_tokens_in_tile)
 
                         if cutlass.const_expr(self.token_back_by_dispatch):
                             # token-back consumes this tile from the local FC2
@@ -6245,6 +6258,30 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                 iket.range_pop()
                 work_tile_info = sched_consumer.consume_work()
 
+            if cutlass.const_expr(
+                getattr(self, "xnuma_tile_fwd", None) is None
+                and getattr(self, "xnuma_progress_addr", None) is not None
+            ):
+                if xprog_expert >= cutlass.Int32(0):
+                    cute.arch.fence_acq_rel_gpu()
+                    cute.arch.barrier(
+                        barrier_id=self.epilog_sync_bar_id,
+                        number_of_threads=32 * len(self.compute_warp_id),
+                    )
+                    if compute_warp == cutlass.Int32(0):
+                        if lane_idx == cutlass.Int32(0):
+                            cute.arch.atomic_add(
+                                cute.make_ptr(
+                                    cutlass.Int32,
+                                    cutlass.Int64(self.xnuma_progress_addr)
+                                    + cutlass.Int64(xprog_expert) * cutlass.Int64(4),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                cutlass.Int32(len(self.compute_warp_id)) * xprog_tokens,
+                                sem="release",
+                                scope="gpu",
+                            )
             if cutlass.const_expr(green_trace is not None):
                 if cutlass.const_expr(self.scheduler_phase_mode != "fused"):
                     if compute_warp == cutlass.Int32(0):

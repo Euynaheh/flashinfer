@@ -11,6 +11,7 @@ from .heuristic import (
     DECODE_MAINLOOP_OPT_MAX_TOKENS,
     DECODE_MAINLOOP_OPT_MIN_TOKENS,
     PREFILL_MAINLOOP_OPT,
+    PREFILL_SPLIT_MAINLOOP_OPT,
 )
 from .jit_config import Sm120JitConfig
 
@@ -42,7 +43,7 @@ def test_default_follows_n128_tiles(model, tokens):
 def test_decode_and_large_ep_keep_unchanged_main_loop():
     assert _spec("dsv41", 16).jit.mainloop_opt == 0
     assert _spec("dsv41", 64).jit.mainloop_opt == 0
-    assert _spec("dsv41", 4096, ep=8).jit.mainloop_opt == 0
+    assert _spec("dsv41", 4096, ep=8).jit.mainloop_opt == PREFILL_SPLIT_MAINLOOP_OPT
 
 
 def test_decode_grouped_publish_default():
